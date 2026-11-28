@@ -1,6 +1,17 @@
 // Decodifica vídeo com WebCodecs (aceleração por hardware quando disponível) e desenha em <canvas>.
 // Enfileira pacotes recebidos enquanto `VideoDecoder.configure()` aguarda a GPU, evitando perder o 1º keyframe!
-import type { StreamInfo } from './api';
+import { api, type StreamInfo } from './api';
+
+/** Perfil/nível H.264 real do SPS ("avc1.PPCCLL"); encoders antigos nem sempre usam High 4.2. */
+export function h264CodecFromAnnexB(data: Uint8Array): string | null {
+  for (let i = 0; i + 7 < data.length; i++) {
+    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 0x1f) === 7) {
+      const hex = (b: number) => b.toString(16).padStart(2, '0').toUpperCase();
+      return `avc1.${hex(data[i + 4])}${hex(data[i + 5])}${hex(data[i + 6])}`;
+    }
+  }
+  return null;
+}
 
 function codecString(v: NonNullable<StreamInfo['video']>): string {
   const big = v.width * v.height > 1920 * 1088;
@@ -29,7 +40,7 @@ export async function probeSupportedCodecs(): Promise<string[]> {
   return out;
 }
 
-export interface PlayerStats { decoded: number; dropped: number; decodeMs: number; hardware: boolean }
+export interface PlayerStats { decoded: number; dropped: number; decodeMs: number; hardware: boolean; errors: number }
 
 export class VideoPlayer {
   private decoder: VideoDecoder | null = null;
@@ -40,7 +51,12 @@ export class VideoPlayer {
   private info: NonNullable<StreamInfo['video']> | null = null;
   private submitted = new Map<number, number>();
   private configSeq = 0;
-  stats: PlayerStats = { decoded: 0, dropped: 0, decodeMs: 0, hardware: false };
+  stats: PlayerStats = { decoded: 0, dropped: 0, decodeMs: 0, hardware: false, errors: 0 };
+  /** Depois de erros repetidos no decodificador da placa, decodifica no processador. */
+  private forceSoftware = false;
+  private errorTimes: number[] = [];
+  private codecOverride: string | null = null;
+  private config: VideoDecoderConfig | null = null;
   onNeedKeyframe: () => void = () => {};
 
   constructor(private canvas: HTMLCanvasElement) {
@@ -53,18 +69,28 @@ export class VideoPlayer {
       return;
     }
     const token = ++this.configSeq;
+    if (this.info && this.info.codec !== v.codec) this.codecOverride = null;
     this.info = v;
-    this.canvas.width = v.width;
-    this.canvas.height = v.height;
+    // Mudar o tamanho do canvas apaga a imagem: só quando muda de verdade (um erro de decodificação
+    // não pode deixar a tela preta enquanto espera o próximo keyframe).
+    if (this.canvas.width !== v.width) this.canvas.width = v.width;
+    if (this.canvas.height !== v.height) this.canvas.height = v.height;
     this.reset();
     if (typeof VideoDecoder === 'undefined') return;
 
     this.configuring = true;
-    const base: VideoDecoderConfig = { codec: codecString(v), codedWidth: v.width, codedHeight: v.height, optimizeForLatency: true };
-    const hw = await VideoDecoder.isConfigSupported({ ...base, hardwareAcceleration: 'prefer-hardware' }).catch(() => null);
+    const base: VideoDecoderConfig = {
+      codec: this.codecOverride ?? codecString(v), codedWidth: v.width, codedHeight: v.height, optimizeForLatency: true,
+    };
+    const hw = this.forceSoftware
+      ? null
+      : await VideoDecoder.isConfigSupported({ ...base, hardwareAcceleration: 'prefer-hardware' }).catch(() => null);
     if (token !== this.configSeq) return;
     this.stats.hardware = !!hw?.supported;
-    const config = hw?.supported ? { ...base, hardwareAcceleration: 'prefer-hardware' as const } : base;
+    const config: VideoDecoderConfig = hw?.supported
+      ? { ...base, hardwareAcceleration: 'prefer-hardware' }
+      : this.forceSoftware ? { ...base, hardwareAcceleration: 'prefer-software' } : base;
+    this.config = config;
 
     this.decoder = new VideoDecoder({
       output: (frame) => {
@@ -77,10 +103,7 @@ export class VideoPlayer {
         frame.close();
         this.stats.decoded++;
       },
-      error: (e) => {
-        console.warn('decoder', e);
-        this.recover();
-      },
+      error: (e) => this.recover(e),
     });
     this.decoder.configure(config);
     this.waitingKey = true;
@@ -114,6 +137,14 @@ export class VideoPlayer {
     const pts = Number(dv.getBigInt64(2, true));
     if (this.waitingKey && !key) { this.stats.dropped++; return; }
     this.waitingKey = false;
+    if (key && this.info?.codec === 'H264' && this.config) {
+      const real = h264CodecFromAnnexB(new Uint8Array(buf, 18, Math.min(256, buf.byteLength - 18)));
+      if (real && real !== this.config.codec) {
+        this.codecOverride = real;
+        this.config = { ...this.config, codec: real };
+        try { this.decoder.configure(this.config); } catch (e) { this.recover(e); return; }
+      }
+    }
     if (this.decoder.decodeQueueSize > 6 && !key) {
       this.stats.dropped++;
       this.waitingKey = true;
@@ -125,12 +156,22 @@ export class VideoPlayer {
     try {
       this.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: pts, data: new Uint8Array(buf, 18) }));
     } catch (e) {
-      console.warn('decode', e);
-      this.recover();
+      this.recover(e);
     }
   }
 
-  private recover() {
+  private recover(e: unknown) {
+    const now = performance.now();
+    this.errorTimes = this.errorTimes.filter((t) => now - t < 15000);
+    this.errorTimes.push(now);
+    this.stats.errors++;
+    const where = this.stats.hardware ? 'placa de vídeo' : 'processador';
+    void api.logUi('warn', `decodificador (${where}, ${this.config?.codec ?? '?'}): ${String(e)}`).catch(() => {});
+    if (this.errorTimes.length >= 2 && !this.forceSoftware) {
+      // O decodificador da placa não está aceitando este vídeo: o do processador é mais tolerante.
+      this.forceSoftware = true;
+      void api.logUi('warn', 'decodificador: erros repetidos, passando a decodificar no processador').catch(() => {});
+    }
     const v = this.info;
     this.info = null;
     if (v) void this.configure(v);

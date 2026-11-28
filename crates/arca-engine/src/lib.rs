@@ -4,7 +4,7 @@
 pub mod host;
 pub mod viewer;
 
-pub use host::{AudioSelection, HostConfig, HostPreviewSink, HostSession, HostStats, VideoSettings};
+pub use host::{AudioSelection, HostConfig, HostPreviewSink, HostSession, EncoderMode, HostStats, VideoSettings};
 pub use viewer::{VideoSink, ViewerSession, ViewerStats, WatchOptions};
 
 use arca_codec::VideoCodec;

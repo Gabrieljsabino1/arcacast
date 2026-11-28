@@ -67,6 +67,10 @@ pub struct Store {
     /// Instala sozinho as versões novas publicadas no GitHub (quando não está numa sala).
     #[serde(default = "yes")]
     pub auto_update: bool,
+    /// Modo de encoder que funcionou por "placa / driver" (ex.: GPUs antigas precisam do compatível).
+    /// Driver atualizado = chave nova = tenta o modo normal de novo.
+    #[serde(default)]
+    pub encoder_modes: std::collections::HashMap<String, String>,
 }
 
 impl Default for Store {
@@ -78,6 +82,7 @@ impl Default for Store {
             close_action: CloseAction::Ask,
             ignored: Vec::new(),
             auto_update: true,
+            encoder_modes: Default::default(),
         }
     }
 }

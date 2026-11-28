@@ -12,6 +12,8 @@ import {
   Broadcast, Check, Copy, Eye, EyeOff, Fullscreen, Gauge, Grid, LogOut, Move, Mute, Pip, Play, PopOut, Sliders, StopScreen, Users, Volume, X,
 } from '../icons';
 import { dragWindow, pipLabel } from '../windowDrag';
+import { PasswordField } from '../components/Modals';
+import { Lock } from '../icons';
 import { sfx } from '../sfx';
 import { isTauri } from '../mock';
 
@@ -428,6 +430,7 @@ export function Room({
   const [gains, setGains] = useState<Record<string, number>>({});
   const savedBounds = useRef<{ size: PhysicalSize; pos: PhysicalPosition } | null>(null);
   const bitrateTimer = useRef(0);
+  const [newPassword, setNewPassword] = useState('');
   /** Transmissões abertas em janela separada (streamerId -> código), para levar a outro monitor. */
   const [popped, setPopped] = useState<Record<string, string>>({});
 
@@ -670,6 +673,7 @@ export function Room({
             {room ? `Sala de ${room.ownerName}` : 'Transmissão'}
           </h1>
           <span className="dim small">· {members.length || 1} na sala{totalStreams > 0 ? ` · ${totalStreams}/2 telas` : ''}</span>
+          {room?.hasPassword && <span className="chip" title="Só entra quem digitar a senha"><Lock width={11} /> COM SENHA</span>}
 
           <div className="spacer" />
 
@@ -958,6 +962,36 @@ export function Room({
                   <option value="ask">Todos pedem para entrar</option>
                   <option value="open">Qualquer um com o código</option>
                 </select>
+              </div>
+            )}
+
+            {isOwner && room && (
+              <div className="section">
+                <div className="label">Senha da sala</div>
+                <PasswordField
+                  value={newPassword}
+                  onChange={setNewPassword}
+                  placeholder={room.hasPassword ? 'Nova senha' : 'Sem senha'}
+                  onEnter={() => {
+                    if (!newPassword.trim()) return;
+                    void api.setRoomPassword(newPassword.trim()).then(() => { setNewPassword(''); notify('Senha da sala definida.'); refreshAll(); });
+                  }}
+                />
+                <div className="row">
+                  <button className="btn sm grow" disabled={!newPassword.trim()}
+                    onClick={() => void api.setRoomPassword(newPassword.trim()).then(() => { setNewPassword(''); notify('Senha da sala definida.'); refreshAll(); })}>
+                    {room.hasPassword ? 'Trocar senha' : 'Definir senha'}
+                  </button>
+                  {room.hasPassword && (
+                    <button className="btn sm ghost grow"
+                      onClick={() => void api.setRoomPassword(null).then(() => { notify('A sala não tem mais senha.'); refreshAll(); })}>
+                      Tirar senha
+                    </button>
+                  )}
+                </div>
+                <div className="faint tiny">
+                  {room.hasPassword ? 'Quem já está na sala continua. Quem entrar agora precisa da senha.' : 'Com senha, só entra quem digitar a senha certa.'}
+                </div>
               </div>
             )}
           </aside>

@@ -2,6 +2,16 @@
 
 Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz).
 
+## v1.0.1 (2026-11-28) — Salas com senha e PCs mais antigos
+- **Salas com senha:** ao criar a sala (agora abre uma janelinha com "Quem pode entrar" e a senha) ou ao transmitir, dá para definir uma senha. Quem entra digita a senha; quem acerta entra direto, sem pedir aceitação. 5 erros bloqueiam a pessoa por 10 minutos. O dono troca ou tira a senha na lateral da sala, e o cabeçalho mostra "COM SENHA". Numa sala com senha, a transmissão só aceita quem passou pela sala (o código de quem transmite não serve de atalho). Salas sem senha continuam abertas para quem ainda está na 1.0.0; nas com senha, a 1.0.0 não consegue entrar.
+- **Novidades e versão:** canto inferior esquerdo da tela inicial com "Novidades" (o que mudou em cada versão, com uma bolinha até a pessoa ver a da versão atual) e "ArcaCast vX.Y.Z".
+- **Logs em Ajustes:** seção própria com o caminho da pasta e o botão "Abrir pasta de logs".
+- **Encoder que aprende com a placa:** antes de anunciar a transmissão, o ArcaCast testa se o encoder devolve o primeiro quadro. Se não devolver, ou se travar durante a live, ele sobe um degrau: normal → **compatível** (H.264 com bitrate constante e sem modo de baixa latência, que GPUs antigas como a RX 550 aceitam melhor) → **software** limitado a 720p30 (antes o software rodava em 1080p60, afogava processadores mais antigos e picotava o áudio). O modo que funcionou fica salvo por placa + versão do driver, então só acontece uma vez; atualizar o driver faz tentar o normal de novo.
+- **Volta sozinho depois de erro:** se a captura ou o encoder falharem (driver de vídeo reiniciado, troca de GPU, janela que parou de gerar imagem), a transmissão tenta de novo sozinha em 2, 4, 8 s… em vez de ficar preta até alguém trocar a fonte.
+- **Largura múltipla de 16:** janelas com tamanhos "tortos" (ex.: 1282 px) são codificadas em 1280 px; encoders antigos travavam ou corrompiam a imagem com isso.
+- **Quem assiste:** um erro no decodificador não apaga mais a tela (ficava preta até o próximo quadro completo). O decodificador usa o perfil H.264 real do vídeo recebido, e se o da placa de vídeo falhar duas vezes em 15 s passa a decodificar no processador.
+- **Log e diagnóstico:** o app agora grava log em `%APPDATA%\ArcaCast\logs` (antes, na versão instalada, os erros se perdiam). Em Ajustes, **Copiar diagnóstico** gera um relatório (versão, Windows, placas de vídeo e drivers, encoders, estado da transmissão, decodificação e o log recente) para colar no Discord, e **Abrir pasta de logs**. O log não guarda o título das janelas transmitidas.
+
 ## v1.0.0 (2026-11-28) — primeira versão no GitHub
 - **Atualização automática pelo GitHub** (mesmo esquema da Babi): o app procura versão nova 6 s depois de abrir e a cada 4 h. Fora de uma sala, mostra a versão nova com contagem de 8 s e instala sozinho (ou "Depois"); dentro de uma sala nunca atualiza, só mostra o selo "ATUALIZAÇÃO x.y.z" na barra de título. Em Ajustes: "Procurar agora" e "Atualizar sozinho / Só avisar". O pacote só é instalado se a assinatura Ed25519 e o SHA-256 publicado no `latest.json` conferirem.
 - **Instalador com a cara do ArcaCast:** imagens próprias (lateral e cabeçalho com o emblema, a malha P2P e o laranja do app), ícone do app, instalação por usuário (sem pedir administrador) e em português.

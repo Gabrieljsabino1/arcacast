@@ -44,6 +44,9 @@ pub enum StreamCmd {
         /// Exige aprovação (aprova automaticamente nomes contendo "ok")
         #[arg(long)]
         ask: bool,
+        /// Força o modo do encoder: auto, compat ou software
+        #[arg(long, default_value = "auto")]
+        encoder_mode: String,
     },
     /// Assiste a uma transmissão
     Watch {
@@ -68,8 +71,8 @@ pub fn run(cmd: StreamCmd) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         match cmd {
-            StreamCmd::Host { profile, window, monitor, audio, codec, height, fps, bitrate, secs, max_direct, ask } => {
-                host(profile, window, monitor, audio, codec, height, fps, bitrate, secs, max_direct, ask).await
+            StreamCmd::Host { profile, window, monitor, audio, codec, height, fps, bitrate, secs, max_direct, ask, encoder_mode } => {
+                host(profile, window, monitor, audio, codec, height, fps, bitrate, secs, max_direct, ask, encoder_mode).await
             }
             StreamCmd::Watch { host, profile, secs, out, relay_slots, economy } => watch(host, profile, secs, out, relay_slots, economy).await,
         }
@@ -102,8 +105,12 @@ async fn host(
     secs: u64,
     max_direct: usize,
     ask: bool,
+    encoder_mode: String,
 ) -> Result<()> {
     let target = pick_target(window, monitor)?;
+    let mode = arca_engine::EncoderMode::parse(&encoder_mode).ok_or_else(|| anyhow::anyhow!("modo inválido: {encoder_mode}"))?;
+    let adapter_key = arca_capture::video::D3D::new(Some(target.monitor()))?.adapter_key;
+    let learned_modes = vec![(adapter_key, mode)];
     let apps = list_audio_apps()?;
     let mut sel = Vec::new();
     for spec in audio {
@@ -130,7 +137,7 @@ async fn host(
     };
     let cfg = HostConfig {
         title: target.label(),
-        video: VideoSettings { target, codec: codec.into(), max_height: height, fps, bitrate_kbps: bitrate, show_cursor: true },
+        video: VideoSettings { target, codec: codec.into(), max_height: height, fps, bitrate_kbps: bitrate, show_cursor: true, learned_modes },
         audio: sel,
     };
     let session = tokio::task::block_in_place(|| HostSession::start(cfg, media.clone()))?;
@@ -147,7 +154,7 @@ async fn host(
             _ = tick.tick() => {
                 let s = session.stats();
                 let viewers: Vec<String> = media.viewer_stats().iter().map(|v| format!("{}({} rtt={:.1}ms {}kbps drop={})", v.name, if v.direct {"P2P"} else {"RELAY"}, v.rtt_ms, v.received_kbps, v.dropped_frames)).collect();
-                println!("{}x{} {:.0}fps (fonte {:.0}) {} kbps enc={:.1}ms kf={} áudio={:?} | {}", s.width, s.height, s.fps, s.source_fps, s.kbps, s.encode_ms, s.keyframes,
+                println!("{}x{} {:.0}fps (fonte {:.0}) {} kbps enc={:.1}ms kf={} modo={} áudio={:?} | {}", s.width, s.height, s.fps, s.source_fps, s.kbps, s.encode_ms, s.keyframes, s.encoder_mode,
                     s.audio_peaks.iter().map(|(n,p)| format!("{n}:{p:.2}")).collect::<Vec<_>>(), viewers.join(" "));
                 if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) { break; }
             }

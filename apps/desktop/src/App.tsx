@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { api, type AppInfo, type Contact, type FriendRequest, type HostReq, type UpdateInfo } from './api';
+import { api, type AppInfo, type Contact, type FriendRequest, type HostReq, type Policy, type UpdateInfo } from './api';
 import { probeSupportedCodecs } from './player';
 import { sfx } from './sfx';
 import { isTauri } from './mock';
@@ -8,6 +8,8 @@ import { TitleBar } from './components/TitleBar';
 import { Settings } from './components/Settings';
 import { CloseModal } from './components/CloseModal';
 import { UpdateModal } from './components/UpdateModal';
+import { CreateRoomModal, JoinPasswordModal, NotesModal } from './components/Modals';
+import { RELEASE_NOTES } from './releaseNotes';
 import { BootSplash, BOOT_REVEAL_MS, BOOT_TOTAL_MS } from './components/BootSplash';
 import { Broadcast } from './icons';
 import { Hub } from './views/Hub';
@@ -41,6 +43,18 @@ export default function App() {
   const [updateOpen, setUpdateOpen] = useState<'auto' | 'manual' | null>(null);
   const [updatePostponed, setUpdatePostponed] = useState(false);
   const [autoUpdate, setAutoUpdate] = useState(true);
+  const [createRoomOpen, setCreateRoomOpen] = useState(false);
+  const [passwordPrompt, setPasswordPrompt] = useState<{ code: string; wrong: boolean } | null>(null);
+  const [notesOpen, setNotesOpen] = useState(false);
+  // Bolinha em "Novidades" até a pessoa abrir as notas da versão atual.
+  const [notesSeen, setNotesSeen] = useState(() => {
+    try { return localStorage.getItem('arca.notes.seen') === RELEASE_NOTES[0]?.version; } catch { return true; }
+  });
+  const openNotes = () => {
+    setNotesOpen(true);
+    setNotesSeen(true);
+    try { localStorage.setItem('arca.notes.seen', RELEASE_NOTES[0]?.version ?? ''); } catch { /* ignore */ }
+  };
 
   const notify = useCallback((msg: string, error?: boolean) => {
     if (error) sfx.error();
@@ -172,9 +186,10 @@ export default function App() {
 
   const live = hostReq !== null;
 
-  const createRoomOnly = async () => {
+  const createRoomOnly = async (policy: Policy, password: string) => {
     try {
-      await api.createRoom('contacts');
+      await api.createRoom(policy, password);
+      setCreateRoomOpen(false);
       sfx.roomJoin();
       setInRoom(true);
       setView({ kind: 'room', animKey: Date.now() });
@@ -183,15 +198,21 @@ export default function App() {
     }
   };
 
-  const joinRoomByCode = async (code: string) => {
+  const joinRoomByCode = async (code: string, password?: string) => {
+    setPasswordPrompt(null);
     setView({ kind: 'joining', label: 'Conectando à sala P2P…' });
     try {
-      await api.joinRoom(code);
+      await api.joinRoom(code, password);
       sfx.roomJoin();
       setInRoom(true);
       setView({ kind: 'room', directFallbackCode: null, animKey: Date.now() });
     } catch (e) {
       const msg = String(e);
+      if (/SENHA_NECESSARIA|SENHA_INCORRETA/.test(msg)) {
+        setView({ kind: 'hub' });
+        setPasswordPrompt({ code, wrong: /SENHA_INCORRETA/.test(msg) });
+        return;
+      }
       if (/alpn|incompativel/i.test(msg)) {
         sfx.roomJoin();
         setInRoom(true);
@@ -273,7 +294,10 @@ export default function App() {
               try { await api.setProfile(nick, color); setInfo(await api.appInfo()); } catch (e) { notify(String(e), true); }
             }}
             onStartStream={() => setView({ kind: 'setup', mode: 'new', returnToRoom: false })}
-            onCreateRoom={() => void createRoomOnly()}
+            onCreateRoom={() => setCreateRoomOpen(true)}
+            version={info.version}
+            notesUnseen={!notesSeen}
+            onShowNotes={openNotes}
             onReturnRoom={() => setView({ kind: 'room', animKey: 0 })}
             onJoinRoom={(code) => void joinRoomByCode(code)}
             onAddContact={async (code, nick) => {
@@ -342,6 +366,15 @@ export default function App() {
           onClose={() => setSettings(false)}
         />
       )}
+      {createRoomOpen && <CreateRoomModal onCancel={() => setCreateRoomOpen(false)} onCreate={createRoomOnly} />}
+      {passwordPrompt && (
+        <JoinPasswordModal
+          wrong={passwordPrompt.wrong}
+          onCancel={() => setPasswordPrompt(null)}
+          onSubmit={(pw) => void joinRoomByCode(passwordPrompt.code, pw)}
+        />
+      )}
+      {notesOpen && <NotesModal onClose={() => setNotesOpen(false)} />}
       {update && updateOpen && (
         <UpdateModal
           info={update}

@@ -178,7 +178,17 @@ pub enum RoomMsg {
     Closed { reason: String },
     Ping { t_us: u64 },
     Pong { t_us: u64 },
+    /// Anfitrião -> Participante: a sala tem senha (`wrong` = a enviada estava errada). Novo na
+    /// v1.0.1, no fim do enum: salas sem senha nunca mandam isto, então versões antigas seguem
+    /// entrando nelas (por isso não subiu o `PROTOCOL_VERSION`).
+    PasswordRequired { wrong: bool },
+    /// Participante -> Anfitrião: resposta ao `PasswordRequired`.
+    Password(String),
 }
+
+/// Erros de senha devolvidos por `RoomClient::connect` (a interface reconhece estes textos).
+pub const ERR_PASSWORD_REQUIRED: &str = "SENHA_NECESSARIA";
+pub const ERR_PASSWORD_WRONG: &str = "SENHA_INCORRETA";
 
 impl RoomMsg {
     pub fn encode(&self) -> Result<Vec<u8>> {

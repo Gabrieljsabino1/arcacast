@@ -43,6 +43,8 @@ export interface RoomStatus {
   roomCode: string;
   ownerName: string;
   isOwner: boolean;
+  /** A sala tem senha (anfitrião: definida por ele; participante: entrou digitando a senha). */
+  hasPassword?: boolean;
   policy: Policy;
   maxStreams: number;
   commonCodecs: ('h264' | 'hevc' | 'av1')[];
@@ -86,6 +88,8 @@ export interface HostReq {
   height: number; fps: number; bitrateKbps: number; showCursor: boolean;
   maxDirect: number; policy: Policy;
   contentMode?: ContentMode;
+  /** Senha da sala aberta junto com a transmissão (vazia = sem senha). */
+  password?: string | null;
 }
 export interface UpdateInfo { version: string; currentVersion: string; notes: string | null; date: string | null }
 export type UpdateEvent =
@@ -105,8 +109,10 @@ export const api = {
   listTargets: () => invoke<Target[]>('list_targets'),
   targetThumbnail: (id: string) => invoke<string | null>('target_thumbnail', { id }),
   listAudioApps: () => invoke<AudioApp[]>('list_audio_apps'),
-  createRoom: (policy?: Policy) => invoke<RoomStatus>('create_room', { policy: policy ?? null }),
-  joinRoom: (code: string) => invoke<RoomStatus>('join_room', { code }),
+  createRoom: (policy?: Policy, password?: string) =>
+    invoke<RoomStatus>('create_room', { policy: policy ?? null, password: password || null }),
+  joinRoom: (code: string, password?: string) => invoke<RoomStatus>('join_room', { code, password: password || null }),
+  setRoomPassword: (password: string | null) => invoke<void>('set_room_password', { password: password || null }),
   leaveRoom: () => invoke<void>('leave_room'),
   roomStatus: () => invoke<RoomStatus | null>('room_status'),
   setRoomPolicy: (policy: Policy) => invoke<void>('set_room_policy', { policy }),
@@ -138,6 +144,9 @@ export const api = {
   getCloseAction: () => invoke<CloseAction>('get_close_action'),
   setCloseAction: (action: CloseAction) => invoke<void>('set_close_action', { action }),
   hideToTray: () => invoke<void>('hide_to_tray'),
+  logUi: (level: 'info' | 'warn' | 'error', message: string) => invoke<void>('log_ui', { level, message }),
+  diagnostics: (ui?: string) => invoke<string>('diagnostics', { ui: ui ?? null }),
+  openLogs: () => invoke<void>('open_logs'),
   checkUpdate: () => invoke<UpdateInfo | null>('check_update'),
   installUpdate: (cb: (e: UpdateEvent) => void) => {
     const ch = new Channel<UpdateEvent>();

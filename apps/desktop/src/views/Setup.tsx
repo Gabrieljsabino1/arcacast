@@ -4,6 +4,7 @@ import {
 } from '../api';
 import { AppIcon, ContentModePicker, Meter, ResolutionPicker } from '../components/bits';
 import { Back, Broadcast, Camera, Check, Monitor, Refresh, Window } from '../icons';
+import { PasswordField } from '../components/Modals';
 
 type Tab = Target['kind'];
 
@@ -54,6 +55,7 @@ export function Setup({ mode, initial, commonCodecs, inExistingRoom, onCancel, o
   const [codec, setCodec] = useState<HostReq['codec']>(initial?.codec ?? 'h264');
   const [maxDirect, setMaxDirect] = useState(initial?.maxDirect ?? 4);
   const [policy, setPolicy] = useState<Policy>(initial?.policy ?? 'contacts');
+  const [password, setPassword] = useState('');
   const [cursor, setCursor] = useState(initial?.showCursor ?? true);
   const [advanced, setAdvanced] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -163,6 +165,7 @@ export function Setup({ mode, initial, commonCodecs, inExistingRoom, onCancel, o
         maxDirect,
         policy,
         contentMode,
+        password: inExistingRoom ? null : password.trim() || null,
       });
     } catch (e) {
       setError(String(e));
@@ -309,6 +312,11 @@ export function Setup({ mode, initial, commonCodecs, inExistingRoom, onCancel, o
                   {POLICIES.map((o) => <option key={o.id} value={o.id}>{o.t}</option>)}
                 </select>
                 <div className="faint tiny">{POLICIES.find((o) => o.id === policy)!.d}.</div>
+                <div className="field" style={{ marginTop: 6 }}>
+                  <span className="small">Senha da sala (opcional)</span>
+                  <PasswordField value={password} onChange={setPassword} />
+                  {password.trim() && <div className="faint tiny">Quem digitar a senha certa entra direto.</div>}
+                </div>
               </div>
             )}
 

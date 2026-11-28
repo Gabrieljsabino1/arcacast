@@ -17,7 +17,7 @@ const info: AppInfo = {
   id: 'f'.repeat(64),
   code: 'ARCA-a4r2kq7mzt3xb5nfy6wcuhe2jdpv9sl4gqo7rx3tkm5ab2nzc6dwe',
   profile: { nick: 'Kyo', color: '#FF5500' },
-  version: '1.0.0',
+  version: '1.0.1',
 };
 const contacts: Contact[] = [
   { id: '1', code: 'ARCA-1', nick: 'Babi', color: '#C792EA', online: true, live: 'Final do Brasileirão (+1 tela)', roomCode: 'ARCA-1', viewers: 5, streams: 2, direct: true },
@@ -59,6 +59,7 @@ const roomSnap = (): RoomStatus => ({
   roomCode: info.code,
   ownerName: 'Kyo',
   isOwner: true,
+  hasPassword: !!roomPassword,
   policy: 'contacts',
   maxStreams: 2,
   commonCodecs: ['h264', 'hevc', 'av1'],
@@ -103,6 +104,7 @@ if (typeof location !== 'undefined' && location.search.includes('autoeco')) {
   Object.assign(viewer, { economy: true, autoEconomy: true });
 }
 let closeAction = 'ask';
+let roomPassword: string | null = null;
 let autoUpdate = true;
 
 export class MockChannel<T> {
@@ -154,8 +156,12 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case 'list_targets': return targets;
     case 'target_thumbnail': await new Promise((r) => setTimeout(r, 80)); return thumbs[args.id as string] ?? null;
     case 'list_audio_apps': return apps();
-    case 'create_room':
+    case 'create_room': roomPassword = String(args.password ?? '') || null; return roomSnap();
     case 'join_room':
+      // Pré-visualização do pedido de senha: o código ARCA-SENHA exige a senha 1234.
+      if (args.code === 'ARCA-SENHA' && args.password !== '1234') throw new Error(args.password ? 'SENHA_INCORRETA' : 'SENHA_NECESSARIA');
+      return roomSnap();
+    case 'set_room_password': roomPassword = String(args.password ?? '') || null; return null;
     case 'room_status': return roomSnap();
     case 'start_host': mockHosting = true; return null;
     case 'stop_host': mockHosting = false; activeStreams.delete('preview'); return null;
@@ -167,6 +173,7 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case 'watch': void mockStreamFeed(String(args.code ?? 'watch'), args); return null;
     case 'set_watch_quality': return true;
     case 'stop_watch': if (args.code) activeStreams.delete(String(args.code)); else activeStreams.clear(); return null;
+    case 'diagnostics': return `ArcaCast ${info.version} (dados fictícios)\n\n[Interface]\n${String(args.ui ?? '')}`;
     case 'check_update': return location.search.includes('update')
       ? { version: '1.0.1', currentVersion: info.version, notes: 'Correções de rede e da prévia.', date: null }
       : null;

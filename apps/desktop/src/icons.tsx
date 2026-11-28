@@ -41,4 +41,7 @@ export const Camera = (p: P) => <svg {...base} {...p}><path d="M3 8.5A1.5 1.5 0 
 export const PopOut = (p: P) => <svg {...base} {...p}><path d="M14 4h6v6M20 4l-8 8" /><path d="M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10" /></svg>;
 export const UserPlus = (p: P) => <svg {...base} {...p}><circle cx="9.5" cy="8.5" r="3.5" /><path d="M3 19.5a6.5 6.5 0 0 1 13 0M19 8v6M16 11h6" /></svg>;
 export const Move = (p: P) => <svg {...base} {...p}><path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3" /></svg>;
+export const Lock = (p: P) => <svg {...base} {...p}><rect x="5" y="10.5" width="14" height="10" rx="1.5" /><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" /></svg>;
+export const Sparkle = (p: P) => <svg {...base} {...p}><path d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1-5.1-1.9 5.1-1.9z" /><path d="M18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z" /></svg>;
+export const Folder = (p: P) => <svg {...base} {...p}><path d="M3.5 7A1.5 1.5 0 0 1 5 5.5h4l2 2h8A1.5 1.5 0 0 1 20.5 9v8.5A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" /></svg>;
 export const Pencil = (p: P) => <svg {...base} {...p}><path d="M15.5 4.5l4 4L8 20H4v-4L15.5 4.5z" /><path d="M13.5 6.5l4 4" /></svg>;

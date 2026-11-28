@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { AppInfo, Contact, FriendRequest } from '../api';
 import { AVATAR_ICONS, AvatarGlyph, formatAvatarToken, parseAvatarToken, type AvatarIconId } from '../avatars';
 import { Avatar } from '../components/bits';
-import { Broadcast, Copy, Pencil, Play, Trash, UserPlus, Users } from '../icons';
+import { Broadcast, Copy, Pencil, Play, Sparkle, Trash, UserPlus, Users } from '../icons';
 
 const COLORS = ['#FF5500', '#E8E9EC', '#6EA8FE', '#7EE0B5', '#F2C94C', '#C792EA', '#FF7A90'];
 
@@ -22,10 +22,14 @@ interface Props {
   onAddContact: (code: string, nick: string) => Promise<void>;
   onRemoveContact: (id: string) => void;
   notify: (msg: string, error?: boolean) => void;
+  version: string;
+  notesUnseen: boolean;
+  onShowNotes: () => void;
 }
 
 export function Hub({
   info, booted, contacts, requests, onRespondRequest, inRoom, live, onProfile, onStartStream, onCreateRoom, onReturnRoom, onJoinRoom, onAddContact, onRemoveContact, notify,
+  version, notesUnseen, onShowNotes,
 }: Props) {
   const [nick, setNick] = useState(info.profile.nick);
   const [editingAvatar, setEditingAvatar] = useState(false);
@@ -164,6 +168,14 @@ export function Hub({
               onKeyDown={(e) => e.key === 'Enter' && joinCode.trim() && onJoinRoom(joinCode.trim())} />
             <button className="btn" disabled={!joinCode.trim()} onClick={() => onJoinRoom(joinCode.trim())}><Play /> Entrar</button>
           </div>
+        </div>
+
+        <div className="hub-foot stagger-3">
+          <button className="notes-btn" onClick={onShowNotes} title="O que mudou nesta versão">
+            <Sparkle width={14} /> Novidades
+            {notesUnseen && <span className="notes-dot" aria-label="novidade não vista" />}
+          </button>
+          <span className="app-version">ArcaCast v{version}</span>
         </div>
       </aside>
 

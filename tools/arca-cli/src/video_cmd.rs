@@ -139,7 +139,7 @@ fn record(target: CaptureTarget, codec: VideoCodec, max_h: u32, fps: u32, bps: u
     let (w, h) = output_size(first.width, first.height, max_h);
     drop(first);
     let mut conv = Nv12Converter::new(&d3d, w, h)?;
-    let mut enc = HwEncoder::new(&d3d.device, d3d.adapter_luid, EncoderConfig { codec, width: w, height: h, fps, bitrate_bps: bps })?;
+    let mut enc = HwEncoder::new(&d3d.device, d3d.adapter_luid, EncoderConfig { codec, width: w, height: h, fps, bitrate_bps: bps, compat: false })?;
     println!("encoder: {} ({}) {w}x{h}@{fps} {} kbps", enc.info.name, codec.name(), bps / 1000);
 
     if let Some(dir) = out.parent() {

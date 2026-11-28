@@ -1,6 +1,6 @@
 # CLAUDE.md — Guia de Contexto e Decisões Técnicas do ArcaCast
 
-Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.0.0)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
+Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.0.1)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
 
 > **Regra de handoff:** toda mudança relevante atualiza **este arquivo** (o porquê) e o **`docs/CHANGELOG.md`** (o quê, versão mais nova no topo). Antes de mexer, leia os dois e confirme o estado real compilando e testando (comandos na seção 4).
 
@@ -13,7 +13,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 
 ---
 
-## 2. Histórico de Modificações (v0.2 → v1.0.0) e Por Que Foram Feitas
+## 2. Histórico de Modificações (v0.2 → v1.0.1) e Por Que Foram Feitas
 
 ### A. Prévia Local do Host em 60 FPS (Zero-Copy) & Corte de Carga em GPU/CPU (v0.3.0)
 - **Problema na v0.2:** A prévia de quem transmitia era gerada a **1 FPS** copiando a textura nativa inteira (8–33 MB) para RAM com `CopyResource` + `Map(D3D11_MAP_READ)` síncrono dentro da thread crítica `arca-video`, com downscale e JPEG na CPU e Base64 via JSON IPC. Retorno visual travado e *pipeline stalls* de GPU a cada 1 s.
@@ -91,6 +91,16 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 - **Publicação de versões:** só o dono do projeto publica. O procedimento e a localização da chave de assinatura ficam em `RELEASE.local.md` na máquina dele (ignorado pelo git, nunca no repositório). Não documente esse processo em arquivos versionados.
 - **Instalador:** NSIS por usuário (sem administrador), em português, ícone do app e imagens `src-tauri/installer/sidebar.bmp` (164×314) e `header.bmp` (150×57), geradas por `installer/make-images.ps1` (System.Drawing; rode de novo se mudar a marca).
 
+### K. v1.0.1 — GPUs antigas, recuperação e diagnóstico
+- **Caso real:** amigo com RX 550 (Polaris, 2017) tentou transmitir; quem assistia viu a imagem piscar 2 vezes, um chiado e depois tela preta. O monitor dele seguiu normal (não foi o driver caindo). Sem log na versão instalada, não havia como confirmar a causa. A hipótese mais provável: encoder entregando só os primeiros quadros, o watchdog recriando (cada recriação = 1 keyframe = 1 "piscada") e caindo no software em 1080p60, que afogava a CPU (vídeo parado, áudio picotado).
+- **`EncoderMode` (`crates/arca-engine/src/host.rs`):** `Auto` (LowDelayVBR) → `Compat` (`EncoderConfig::compat`: CBR, sem `AVLowLatencyMode`/`MF_LOW_LATENCY`, sempre H.264) → `Software` (`SOFTWARE_MAX_HEIGHT` 720, 30 fps, até 2,5 Mbps). `build_original` desce os degraus se a criação falhar; o **autoteste** antes de `ready` exige o 1º quadro codificado em 1,5 s; durante a live, 2 travamentos em 90 s sobem um degrau. O app salva o modo (`Store.encoder_modes`, chave `D3D::adapter_key` = "placa / driver x.y.z.w") via `host_status` e o passa em `VideoSettings::learned_modes`.
+- **`video_thread` tenta de novo sozinho** após erro (espera 2, 4, 8… até 10 s), recriando device D3D, captura e encoder. Cobre driver reiniciado e GPU trocada.
+- **`output_size`** alinha a largura a 16.
+- **Player (`src/player.ts`):** não mexe no tamanho do canvas se não mudou (isso apagava a imagem a cada erro); codec string a partir do SPS (`h264CodecFromAnnexB`); 2 erros em 15 s → `prefer-software`. Erros vão para o log via `log_ui`.
+- **Salas com senha (`RoomMsg::PasswordRequired` / `RoomMsg::Password`, no fim do enum):** o anfitrião (`RoomHost::set_password`, só em memória) pede a senha depois do `Join`; acertou = aprovado (sem pedir aceitação), comparação em tempo constante, 5 erros = 10 min de bloqueio por pessoa (`PW_MAX_FAILURES`/`PW_BLOCK`). `RoomClient::connect` devolve `ERR_PASSWORD_REQUIRED` / `ERR_PASSWORD_WRONG`, que a UI transforma no pedido de senha. Para a senha não ser contornada pelo código de quem transmite, `MediaHost::set_room_only` faz a mídia aceitar só membros da sala/aprovados (e o roster deixa de anunciar "open" aos repassadores). Participante que entrou com senha marca `AppState.room_locked`, e a transmissão dele na sala também fica só para membros. **Compatibilidade:** sala sem senha nunca manda as variantes novas, então a 1.0.0 segue entrando; por isso o `PROTOCOL_VERSION` não subiu (ver invariante 5).
+- **Novidades (`src/releaseNotes.ts` + `NotesModal`):** texto para o usuário, separado do CHANGELOG técnico. Toda versão nova precisa de uma entrada lá.
+- **Log (`src-tauri/src/logging.rs`):** arquivo em `%APPDATA%\ArcaCast\logs\arcacast[-perfil].log`, gira em 4 MB, inclui pânicos. `diagnostics` monta o relatório de Ajustes (GPUs via DXGI com versão do driver, encoders, estado, log recente).
+
 ---
 
 ## 3. Invariantes para Modificações Futuras (NÃO QUEBRAR)
@@ -98,11 +108,12 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 2. **Nunca envie vídeo contínuo quando `!arca_net::is_direct(&conn)` após `HOLEPUNCH_GRACE`.** Os relays públicos da n0 servem só para sinalização/controle e *hole punching*.
 3. **Mantenha a compatibilidade do `store.json` (`#[serde(default)]`)** em `%APPDATA%\ArcaCast\store.json` para não apagar contatos.
 4. **Confira permissões Tauri v2 em `apps/desktop/src-tauri/capabilities/default.json`** ao usar `@tauri-apps/api/window` no frontend (ex.: `allow-outer-position` para PiP). Janelas novas criadas pelo frontend precisam de rótulo coberto em `windows` (hoje `main`, `overlay`, `pip-*`).
-5. **Protocolo (`crates/arca-proto`) usa `postcard`, que codifica o índice da variante:** variante nova de enum vai sempre no **fim**, e qualquer mudança no fio exige **incrementar `PROTOCOL_VERSION`**.
+5. **Protocolo (`crates/arca-proto`) usa `postcard`, que codifica o índice da variante:** variante nova de enum vai sempre no **fim**, e qualquer mudança no fio exige **incrementar `PROTOCOL_VERSION`**. Única exceção aceita: variante nova no fim que só é enviada quando o outro lado optou pelo recurso (ex.: `PasswordRequired` só em sala com senha); nunca mude campos de structs existentes (`RoomSnapshot`, `Control::Hello`...), isso sempre exige subir a versão.
 6. **Quem espera keyframe precisa pedir um.** Todo caminho que põe um espectador em `resync` deve resultar em `keyframe_needed` (o cooldown protege contra tempestade).
 7. **Não leia/grave código-fonte com `Get-Content`/`Set-Content` do PowerShell 5.1:** eles corrompem UTF-8 (acentos). Use as ferramentas de edição ou `bash`/`node`.
 8. **Não remova o watchdog do encoder** (`Layer::stalled` / recriação em `run_pipeline`). Encoder de hardware travado em silêncio era a causa do "0 fps com a tela mexendo". Erro do encoder na thread `arca-video` não pode derrubar a transmissão: recria a camada.
 9. **Versão em três lugares, sempre iguais:** `Cargo.toml` (workspace), `apps/desktop/package.json` e `apps/desktop/src-tauri/tauri.conf.json`. O updater compara a do `tauri.conf.json` com a tag do release.
+10. **Nada de conteúdo pessoal no log:** ele vai para o "Copiar diagnóstico" que os amigos colam no Discord. Não registre título de janela, código `ARCA-`, conteúdo de chat ou caminhos do usuário.
 
 ---
 

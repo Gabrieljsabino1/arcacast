@@ -275,6 +275,7 @@ fn room_snapshot_json(state: &AppState, snap: &RoomSnapshot) -> Value {
         "roomCode": room_code,
         "ownerName": snap.owner_name,
         "isOwner": is_owner,
+        "hasPassword": if is_owner { state.room_host.has_password() } else { state.room_locked.load(Ordering::Acquire) },
         "policy": policy_str(state.room_host.policy()),
         "maxStreams": MAX_ROOM_STREAMS,
         "commonCodecs": snap.common_codecs.iter().map(|c| match c {
@@ -316,11 +317,18 @@ fn room_snapshot_json(state: &AppState, snap: &RoomSnapshot) -> Value {
 
 /// Cria uma sala compartilhada onde nós somos o anfitrião.
 #[tauri::command]
-pub async fn create_room(app: AppHandle, state: State<'_, AppState>, policy: Option<String>) -> CmdResult<Value> {
+pub async fn create_room(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    policy: Option<String>,
+    password: Option<String>,
+) -> CmdResult<Value> {
     leave_room_internal(&app, &state).await;
     let pol = policy_of(policy.as_deref().unwrap_or("contacts"));
     let contacts: Vec<EndpointId> = state.store.lock().unwrap().contacts.iter().filter_map(|c| c.id.parse().ok()).collect();
     state.room_host.set_contacts(contacts);
+    state.room_host.set_password(password);
+    state.media.set_room_only(state.room_host.has_password());
     state.room_host.open(pol);
     let snap = state.room_host.snapshot();
     *state.room_snap.lock().unwrap() = Some(snap.clone());
@@ -329,11 +337,16 @@ pub async fn create_room(app: AppHandle, state: State<'_, AppState>, policy: Opt
 
 /// Entra na sala compartilhada de um amigo pelo código `ARCA-...`.
 #[tauri::command]
-pub async fn join_room(app: AppHandle, state: State<'_, AppState>, code: String) -> CmdResult<Value> {
+pub async fn join_room(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    code: String,
+    password: Option<String>,
+) -> CmdResult<Value> {
     let target = crate::code::decode(&code).map_err(err)?;
     if target == state.ep.id() {
         if !state.room_host.is_open() {
-            return create_room(app, state, None).await;
+            return create_room(app, state, None, None).await;
         }
         let snap = state.room_host.snapshot();
         return Ok(room_snapshot_json(&state, &snap));
@@ -343,13 +356,16 @@ pub async fn join_room(app: AppHandle, state: State<'_, AppState>, code: String)
     let profile = state.store.lock().unwrap().profile.clone();
     let decoders = state.decoders.lock().unwrap().clone();
     let app_pending = app.clone();
-    let (client, mut rx) = RoomClient::connect(&state.ep, target, profile.nick, profile.color, decoders, move || {
+    let locked = password.as_deref().is_some_and(|p| !p.trim().is_empty());
+    let (client, mut rx) = RoomClient::connect(&state.ep, target, profile.nick, profile.color, decoders, password, move || {
         let _ = app_pending.emit("room-pending", ());
     })
     .await
     .map_err(|e| format!("{e:#}"))?;
 
     let snap = client.snapshot().ok_or("sem estado inicial da sala")?;
+    // Só mandamos senha quando a sala pede; se entramos com ela, a sala é trancada.
+    state.room_locked.store(locked, Ordering::Release);
     let ids: Vec<EndpointId> = snap.members.iter().filter_map(|m| EndpointId::from_bytes(&m.id).ok()).collect();
     state.media.set_room_members(ids);
     *state.room_snap.lock().unwrap() = Some(snap.clone());
@@ -407,6 +423,9 @@ async fn leave_room_internal(app: &AppHandle, state: &AppState) {
     }
     *state.room_snap.lock().unwrap() = None;
     state.media.set_room_members(std::iter::empty());
+    state.room_host.set_password(None);
+    state.room_locked.store(false, Ordering::Release);
+    state.media.set_room_only(false);
 }
 
 #[tauri::command]
@@ -419,6 +438,17 @@ pub fn room_status(state: State<'_, AppState>) -> Option<Value> {
         state.room_snap.lock().unwrap().clone()
     }?;
     Some(room_snapshot_json(&state, &snap))
+}
+
+/// Define, troca ou remove (vazia) a senha da sala que hospedamos. Quem já está dentro continua.
+#[tauri::command]
+pub fn set_room_password(state: State<'_, AppState>, password: Option<String>) -> CmdResult<()> {
+    if !state.room_host.is_open() {
+        return Err("só quem criou a sala pode mudar a senha".into());
+    }
+    state.room_host.set_password(password);
+    state.media.set_room_only(state.room_host.has_password());
+    Ok(())
 }
 
 #[tauri::command]
@@ -450,6 +480,9 @@ pub struct HostReq {
     show_cursor: bool,
     max_direct: usize,
     policy: String,
+    /// Senha da sala aberta junto com a transmissão (vazia = sem senha).
+    #[serde(default)]
+    password: Option<String>,
 }
 
 fn audio_of(req: &HostReq) -> Vec<AudioSelection> {
@@ -479,8 +512,39 @@ fn pick_safe_codec(requested: &str, snap: Option<&RoomSnapshot>) -> VideoCodec {
     want
 }
 
-fn video_of(req: &HostReq, target: CaptureTarget, snap: Option<&RoomSnapshot>) -> VideoSettings {
+fn learned_modes(state: &AppState) -> Vec<(String, arca_engine::EncoderMode)> {
+    state
+        .store
+        .lock()
+        .unwrap()
+        .encoder_modes
+        .iter()
+        .filter_map(|(k, v)| arca_engine::EncoderMode::parse(v).map(|m| (k.clone(), m)))
+        .collect()
+}
+
+/// Guarda o modo de encoder que a sessão precisou usar nesta placa (só quando não é o normal).
+fn remember_encoder_mode(state: &AppState, s: &arca_engine::HostStats) {
+    if s.adapter_key.is_empty() || s.encoder_mode == arca_engine::EncoderMode::Auto {
+        return;
+    }
+    let mut store = state.store.lock().unwrap();
+    let mode = s.encoder_mode.as_str().to_string();
+    if store.encoder_modes.get(&s.adapter_key) != Some(&mode) {
+        tracing::info!("lembrando encoder no modo {mode} para {}", s.adapter_key);
+        store.encoder_modes.insert(s.adapter_key.clone(), mode);
+        let _ = store.save();
+    }
+}
+
+fn video_of(
+    req: &HostReq,
+    target: CaptureTarget,
+    snap: Option<&RoomSnapshot>,
+    learned_modes: Vec<(String, arca_engine::EncoderMode)>,
+) -> VideoSettings {
     VideoSettings {
+        learned_modes,
         target,
         codec: pick_safe_codec(&req.codec, snap),
         max_height: req.height,
@@ -510,9 +574,15 @@ pub async fn start_host(app: AppHandle, state: State<'_, AppState>, req: HostReq
     if !state.room_host.is_open() && !in_client_room {
         let contacts: Vec<EndpointId> = state.store.lock().unwrap().contacts.iter().filter_map(|c| c.id.parse().ok()).collect();
         state.room_host.set_contacts(contacts);
+        state.room_host.set_password(req.password.clone());
         state.room_host.open(policy_of(&req.policy));
         *state.room_snap.lock().unwrap() = Some(state.room_host.snapshot());
     }
+    let locked = if state.room_host.is_open() {
+        state.room_host.has_password()
+    } else {
+        state.room_locked.load(Ordering::Acquire)
+    };
 
     // Valida limite de 2 transmissões simultâneas na sala.
     let snap_opt = state.room_snap.lock().unwrap().clone();
@@ -528,13 +598,14 @@ pub async fn start_host(app: AppHandle, state: State<'_, AppState>, req: HostReq
     let title = friendly_title(&target);
     let cfg = HostConfig {
         title: title.clone(),
-        video: video_of(&req, target.clone(), snap_opt.as_ref()),
+        video: video_of(&req, target.clone(), snap_opt.as_ref(), learned_modes(&state)),
         audio: audio_of(&req),
     };
     let media = state.media.clone();
     media.reset_session();
     media.set_policy(policy_of(&req.policy));
     media.set_max_direct(req.max_direct.clamp(1, 20));
+    media.set_room_only(locked);
     media.set_contacts(state.store.lock().unwrap().contacts.iter().filter_map(|c| c.id.parse().ok()));
     if let Some(snap) = &snap_opt {
         let ids: Vec<EndpointId> = snap.members.iter().filter_map(|m| EndpointId::from_bytes(&m.id).ok()).collect();
@@ -569,7 +640,7 @@ pub async fn update_host(state: State<'_, AppState>, req: HostReq) -> CmdResult<
     state.media.set_max_direct(req.max_direct.clamp(1, 20));
     let audio = audio_of(&req);
     let snap_opt = state.room_snap.lock().unwrap().clone();
-    let video = video_of(&req, target.clone(), snap_opt.as_ref());
+    let video = video_of(&req, target.clone(), snap_opt.as_ref(), learned_modes(&state));
     {
         let guard = state.host.lock().unwrap();
         let h = guard.as_ref().ok_or("não está transmitindo")?;
@@ -705,6 +776,7 @@ pub fn host_status(state: State<'_, AppState>) -> Option<Value> {
     let host = state.host.lock().unwrap();
     let h = host.as_ref()?;
     let s = h.stats();
+    remember_encoder_mode(&state, &s);
     let members = state.media.members();
     let vstats = state.media.viewer_stats();
     let kbps_by_id: std::collections::HashMap<String, (u32, u64, bool)> = vstats
@@ -717,7 +789,7 @@ pub fn host_status(state: State<'_, AppState>) -> Option<Value> {
 
     Some(json!({
         "title": state.host_title.lock().unwrap().clone(),
-        "width": s.width, "height": s.height, "encoder": s.encoder, "fps": s.fps, "sourceFps": s.source_fps,
+        "width": s.width, "height": s.height, "encoder": s.encoder, "encoderMode": s.encoder_mode.as_str(), "fps": s.fps, "sourceFps": s.source_fps,
         "kbps": s.kbps, "targetKbps": s.target_kbps, "effectiveKbps": s.effective_kbps, "abrActive": s.abr_active,
         "encodeMs": s.encode_ms, "keyframes": s.keyframes,
         "economyActive": s.economy_active, "economyKbps": s.economy_kbps,
@@ -1043,6 +1115,103 @@ pub fn add_contact(state: State<'_, AppState>, code: String, nick: Option<String
     state.friend_requests.lock().unwrap().retain(|r| r.id != id.to_string());
     sync_contacts(&state, &store);
     Ok(())
+}
+
+// ------------------------------------------------------------------ log e diagnóstico
+
+/// Erros e avisos da interface (decodificador de vídeo, prévia, etc.) vão para o mesmo log do motor.
+#[tauri::command]
+pub fn log_ui(level: String, message: String) {
+    let message: String = message.chars().take(2000).collect();
+    match level.as_str() {
+        "error" => tracing::error!(target: "ui", "{message}"),
+        "warn" => tracing::warn!(target: "ui", "{message}"),
+        _ => tracing::info!(target: "ui", "{message}"),
+    }
+}
+
+/// Relatório para colar no Discord quando algo não funciona: versão, Windows, placas de vídeo,
+/// encoders, estado da transmissão e o final do log.
+#[tauri::command]
+pub async fn diagnostics(state: State<'_, AppState>, ui: Option<String>) -> CmdResult<String> {
+    let host = state.host.lock().unwrap().as_ref().map(|h| h.stats());
+    let viewers: Vec<String> = state
+        .viewers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, e)| {
+            let s = e.session.stats();
+            format!(
+                "assistindo {}: {} · rtt {:.0} ms · {:.0} fps · {} kbps · 480p={} · direto={} · áudio perdido {}",
+                id.fmt_short(),
+                if s.connected { "conectado" } else { "desconectado" },
+                s.rtt_ms,
+                s.fps,
+                s.kbps,
+                s.layer == arca_proto::LAYER_ECONOMY,
+                s.direct,
+                s.audio_lost
+            )
+        })
+        .collect();
+    let (gpus, encoders) = tauri::async_runtime::spawn_blocking(|| {
+        let gpus = arca_capture::video::describe_adapters();
+        let encoders = arca_codec::list_encoders()
+            .map(|l| {
+                l.iter()
+                    .map(|e| format!("{} {} ({})", e.codec.name(), e.name, if e.hardware { "hardware" } else { "software" }))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|e| vec![format!("erro listando encoders: {e:#}")]);
+        (gpus, encoders)
+    })
+    .await
+    .map_err(err)?;
+
+    let mut r = String::new();
+    r.push_str(&format!("ArcaCast {} · Windows {}\n", env!("CARGO_PKG_VERSION"), crate::logging::windows_version()));
+    r.push_str("\n[Placas de vídeo]\n");
+    for g in gpus {
+        r.push_str(&format!("- {g}\n"));
+    }
+    r.push_str("\n[Encoders]\n");
+    for e in encoders {
+        r.push_str(&format!("- {e}\n"));
+    }
+    r.push_str("\n[Transmissão]\n");
+    match host {
+        Some(s) => r.push_str(&format!(
+            "- {}x{} · encoder {} ({}) · {:.0} de {:.0} fps · {} kbps · encode {:.1} ms · erro: {}\n",
+            s.width,
+            s.height,
+            s.encoder,
+            s.encoder_mode,
+            s.fps,
+            s.source_fps,
+            s.kbps,
+            s.encode_ms,
+            s.error.as_deref().unwrap_or("nenhum")
+        )),
+        None => r.push_str("- não está transmitindo\n"),
+    }
+    for v in viewers {
+        r.push_str(&format!("- {v}\n"));
+    }
+    if let Some(ui) = ui.filter(|u| !u.is_empty()) {
+        r.push_str("\n[Interface]\n");
+        r.push_str(&ui);
+        r.push('\n');
+    }
+    r.push_str("\n[Log]\n");
+    r.push_str(&crate::logging::tail(150));
+    Ok(r)
+}
+
+#[tauri::command]
+pub fn open_logs() {
+    let _ = std::fs::create_dir_all(crate::logging::log_dir());
+    let _ = std::process::Command::new("explorer").arg(crate::logging::log_dir()).spawn();
 }
 
 // ------------------------------------------------------------------ atualizações (GitHub Releases)

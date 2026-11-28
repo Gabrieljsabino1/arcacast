@@ -228,6 +228,7 @@ struct HostInner {
     contacts: Mutex<HashSet<EndpointId>>,
     /// Membros da sala compartilhada (autorizados automaticamente sem novo prompt).
     room_members: Mutex<HashSet<EndpointId>>,
+    room_only: AtomicBool,
     approved: Mutex<HashSet<EndpointId>>,
     banned: Mutex<HashSet<EndpointId>>,
     pending: Mutex<HashMap<EndpointId, (JoinRequest, oneshot::Sender<bool>)>>,
@@ -257,6 +258,7 @@ impl MediaHost {
             policy: AtomicU8::new(JoinPolicy::ContactsOrAsk.to_u8()),
             contacts: Mutex::new(HashSet::new()),
             room_members: Mutex::new(HashSet::new()),
+            room_only: AtomicBool::new(false),
             approved: Mutex::new(HashSet::new()),
             banned: Mutex::new(HashSet::new()),
             pending: Mutex::new(HashMap::new()),
@@ -305,6 +307,12 @@ impl MediaHost {
 
     pub fn max_direct(&self) -> usize {
         self.inner.max_direct.load(Ordering::Relaxed)
+    }
+
+    /// Sala com senha: a transmissão só aceita quem passou pela sala (membros ou já aprovados).
+    /// Sem isso, quem tivesse o código de quem transmite assistiria sem digitar a senha.
+    pub fn set_room_only(&self, on: bool) {
+        self.inner.room_only.store(on, Ordering::Relaxed);
     }
 
     pub fn set_policy(&self, p: JoinPolicy) {
@@ -395,7 +403,7 @@ impl MediaHost {
         }
         Some(Control::Roster {
             members: self.subtree(),
-            open: self.policy() == JoinPolicy::Open,
+            open: self.policy() == JoinPolicy::Open && !self.inner.room_only.load(Ordering::Relaxed),
             allowed: allowed.into_iter().collect(),
             banned: self.inner.banned.lock().unwrap().iter().map(|i| *i.as_bytes()).collect(),
         })
@@ -603,6 +611,10 @@ impl MediaHost {
             }
             let in_room = self.inner.room_members.lock().unwrap().contains(&id);
             let is_approved = self.inner.approved.lock().unwrap().contains(&id);
+            if self.inner.room_only.load(Ordering::Relaxed) && !in_room && !is_approved {
+                conn.close(11u32.into(), b"sala com senha - entre pela sala");
+                return Ok(());
+            }
             let needs_ok = !in_room
                 && !is_approved
                 && match self.policy() {

@@ -25,6 +25,55 @@ use crate::to_proto;
 
 const ECONOMY_HEIGHT: u32 = 480;
 const ECONOMY_KBPS: u32 = 1200;
+/// O encoder de software roda no processador: acima disso PCs mais antigos engasgam (e o áudio junto).
+const SOFTWARE_MAX_HEIGHT: u32 = 720;
+const SOFTWARE_MAX_FPS: u32 = 30;
+const SOFTWARE_MAX_KBPS: u32 = 2500;
+
+/// Como a camada original é codificada. Sobe um degrau sozinho quando o encoder trava, e o app guarda
+/// o modo que funcionou por placa + versão do driver (`HostStats::adapter_key`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncoderMode {
+    /// Hardware com baixa latência (LowDelayVBR). Padrão.
+    #[default]
+    Auto,
+    /// Hardware H.264 conservador (bitrate constante, sem modo de baixa latência): GPUs/drivers antigos.
+    Compat,
+    /// Encoder H.264 de software do Windows, limitado a 720p30.
+    Software,
+}
+
+impl EncoderMode {
+    pub fn next(self) -> Self {
+        match self {
+            EncoderMode::Auto => EncoderMode::Compat,
+            _ => EncoderMode::Software,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EncoderMode::Auto => "auto",
+            EncoderMode::Compat => "compatível",
+            EncoderMode::Software => "software",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(EncoderMode::Auto),
+            "compatível" | "compat" => Some(EncoderMode::Compat),
+            "software" => Some(EncoderMode::Software),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for EncoderMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 pub trait HostPreviewSink: Send + Sync + 'static {
     fn info(&self, info: &VideoInfo);
@@ -47,6 +96,8 @@ pub struct VideoSettings {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub show_cursor: bool,
+    /// Modos de encoder que já funcionaram neste PC (chave = `D3D::adapter_key`).
+    pub learned_modes: Vec<(String, EncoderMode)>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +125,9 @@ pub struct HostStats {
     pub audio_peaks: Vec<(String, f32)>,
     pub error: Option<String>,
     pub source_paused: bool,
+    pub encoder_mode: EncoderMode,
+    /// Placa + driver em uso (para o app lembrar o modo de encoder que funcionou).
+    pub adapter_key: String,
 }
 
 enum VideoCmd {
@@ -292,9 +346,13 @@ impl Drop for HostSession {
 
 fn video_thread(shared: Arc<Shared>, mut settings: VideoSettings, rx: Receiver<VideoCmd>, ready: mpsc::SyncSender<Result<()>>) {
     let mut ready = Some(ready);
+    let mut failures = 0u32;
     while !shared.stop.load(Ordering::Relaxed) {
         match run_pipeline(&shared, &settings, &rx, &mut ready) {
-            Ok(Some(next)) => settings = next,
+            Ok(Some(next)) => {
+                settings = next;
+                failures = 0;
+            }
             Ok(None) => return,
             Err(e) => {
                 tracing::error!("vídeo: {e:#}");
@@ -303,13 +361,24 @@ fn video_thread(shared: Arc<Shared>, mut settings: VideoSettings, rx: Receiver<V
                     return;
                 }
                 shared.stats.lock().unwrap().error = Some(format!("{e:#}"));
+                // Antes ficava parado até alguém mudar a fonte. Agora tenta de novo sozinho (com espera
+                // crescente): cobre o driver de vídeo reiniciando, a GPU sendo trocada e a janela que
+                // voltou a gerar imagem. Mudar a fonte continua funcionando na hora.
+                failures += 1;
+                let wait = Duration::from_secs((1u64 << failures.min(4)).min(10));
+                let retry_at = Instant::now() + wait;
                 loop {
                     if shared.stop.load(Ordering::Relaxed) {
                         return;
                     }
+                    if Instant::now() >= retry_at {
+                        tracing::info!("vídeo: tentando de novo (tentativa {failures})");
+                        break;
+                    }
                     match rx.recv_timeout(Duration::from_millis(200)) {
                         Ok(VideoCmd::Reconfigure(next)) => {
                             settings = next;
+                            failures = 0;
                             break;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -335,7 +404,7 @@ struct Layer {
     awaiting_output: Option<Instant>,
     seq: u64,
     kbps: u32,
-    software: bool,
+    mode: EncoderMode,
 }
 
 /// Tempo sem o encoder aceitar ou devolver um quadro até considerá-lo travado.
@@ -343,10 +412,10 @@ const ENCODER_STALL: Duration = Duration::from_millis(2500);
 
 impl Layer {
     #[allow(clippy::too_many_arguments)]
-    fn new(d3d: &D3D, id: u8, codec: VideoCodec, w: u32, h: u32, fps: u32, kbps: u32, software: bool) -> Result<Self> {
+    fn new(d3d: &D3D, id: u8, codec: VideoCodec, w: u32, h: u32, fps: u32, kbps: u32, mode: EncoderMode) -> Result<Self> {
         let conv = Nv12Converter::new(d3d, w, h)?;
-        let cfg = EncoderConfig { codec, width: w, height: h, fps, bitrate_bps: kbps * 1000 };
-        let enc = if software {
+        let cfg = EncoderConfig { codec, width: w, height: h, fps, bitrate_bps: kbps * 1000, compat: mode == EncoderMode::Compat };
+        let enc = if mode == EncoderMode::Software {
             HwEncoder::new_software(&d3d.device, d3d.adapter_luid, cfg)?
         } else {
             HwEncoder::new(&d3d.device, d3d.adapter_luid, cfg)?
@@ -363,7 +432,7 @@ impl Layer {
             awaiting_output: None,
             seq: 0,
             kbps,
-            software,
+            mode,
         })
     }
 
@@ -579,6 +648,44 @@ impl AbrController {
     }
 }
 
+/// Cria a camada original no modo pedido; se o encoder recusar, desce os degraus até o software.
+fn build_original(d3d: &D3D, s: &VideoSettings, src: (u32, u32), kbps: u32, mut mode: EncoderMode) -> Result<Layer> {
+    loop {
+        let soft = mode == EncoderMode::Software;
+        let codec = if mode == EncoderMode::Auto { s.codec } else { VideoCodec::H264 };
+        let (w, h) = output_size(src.0, src.1, if soft { s.max_height.min(SOFTWARE_MAX_HEIGHT) } else { s.max_height });
+        let fps = if soft { s.fps.min(SOFTWARE_MAX_FPS) } else { s.fps };
+        let kbps = if soft { kbps.min(SOFTWARE_MAX_KBPS) } else { kbps };
+        match Layer::new(d3d, LAYER_ORIGINAL, codec, w, h, fps, kbps, mode) {
+            Ok(l) => {
+                tracing::info!("encoder: {} · {} · {w}x{h}@{fps} · {kbps} kbps · modo {mode}", l.enc.info.name, codec.name());
+                return Ok(l);
+            }
+            Err(e) if !soft => {
+                tracing::warn!("encoder no modo {mode} recusou ({e:#}); tentando o próximo modo");
+                mode = mode.next();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Atualiza informações, prévia e telemetria depois de trocar o encoder da camada original.
+fn announce_original(shared: &Shared, original: &Layer, adapter_key: &str) {
+    let vinfo = original.info();
+    shared.info.lock().unwrap().video[0] = Some(vinfo.clone());
+    shared.publish_info();
+    if let Some(ps) = shared.preview_sink.lock().unwrap().as_ref() {
+        ps.info(&vinfo);
+    }
+    let mut st = shared.stats.lock().unwrap();
+    st.width = original.enc.config.width;
+    st.height = original.enc.config.height;
+    st.encoder = original.enc.info.name.clone();
+    st.encoder_mode = original.mode;
+    st.adapter_key = adapter_key.to_string();
+}
+
 fn run_pipeline(
     shared: &Shared,
     s: &VideoSettings,
@@ -603,29 +710,63 @@ fn run_pipeline(
             anyhow::bail!("a fonte não está gerando imagem (janela minimizada?)");
         }
     };
-    let (w, h) = output_size(first.width, first.height, s.max_height);
+    let mut src = (first.width, first.height);
     let (ew, eh) = output_size(first.width, first.height, ECONOMY_HEIGHT);
 
     let initial_kbps = shared.bitrate_kbps.load(Ordering::Relaxed);
     *shared.last_idr.lock().unwrap() = None;
-    let mut original = Layer::new(&d3d, LAYER_ORIGINAL, s.codec, w, h, s.fps, initial_kbps, false)?;
-    // Já converte o primeiro quadro capturado na hora para que a prévia saia em milissegundos!
-    let _ = original.offer(&first.texture, first.width, first.height, Instant::now(), now_us(), true);
+    let learned = s.learned_modes.iter().find(|(k, _)| *k == d3d.adapter_key).map(|(_, m)| *m);
+    tracing::info!(
+        "transmissão: {} · placa {} · fonte {}x{} · modo inicial {}",
+        // Sem o título da janela: ele pode ter conteúdo pessoal e o log vai para o diagnóstico.
+        match &s.target {
+            CaptureTarget::Window { exe, .. } => format!("janela de {exe}"),
+            CaptureTarget::Monitor { width, height, .. } => format!("monitor {width}x{height}"),
+            CaptureTarget::Camera { name, .. } => format!("câmera {name}"),
+        },
+        d3d.adapter_key,
+        src.0,
+        src.1,
+        learned.unwrap_or_default()
+    );
+    let mut original = build_original(&d3d, s, src, initial_kbps, learned.unwrap_or_default())?;
+
+    // Autoteste: o encoder precisa devolver o primeiro quadro antes de anunciarmos a transmissão. Sem
+    // isso, um encoder que trava logo no início (visto em GPUs antigas) fazia quem assiste ver a
+    // imagem piscar a cada recriação e depois ficar preta.
+    loop {
+        // Já converte o primeiro quadro capturado na hora para que a prévia saia em milissegundos!
+        original.offer(&first.texture, first.width, first.height, Instant::now(), now_us(), true)?;
+        let t0 = Instant::now();
+        let mut ok = false;
+        while t0.elapsed() < Duration::from_millis(1500) {
+            match original.pump(shared, None) {
+                Ok((n, ..)) if n > 0 => {
+                    ok = true;
+                    break;
+                }
+                Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => {
+                    tracing::warn!("autoteste do encoder: {e:#}");
+                    break;
+                }
+            }
+        }
+        if ok || original.mode == EncoderMode::Software {
+            break;
+        }
+        let next = original.mode.next();
+        tracing::warn!("autoteste: {} (modo {}) não devolveu o 1º quadro; tentando modo {next}", original.enc.info.name, original.mode);
+        drop(original);
+        original = build_original(&d3d, s, src, initial_kbps, next)?;
+    }
     drop(first);
 
     let mut economy: Option<Layer> = None;
     let mut economy_idle_since: Option<Instant> = None;
-    let vinfo = original.info();
-    shared.info.lock().unwrap().video[0] = Some(vinfo.clone());
-    shared.publish_info();
-    if let Some(ps) = shared.preview_sink.lock().unwrap().as_ref() {
-        ps.info(&vinfo);
-    }
+    announce_original(shared, &original, &d3d.adapter_key);
     {
         let mut st = shared.stats.lock().unwrap();
-        st.width = w;
-        st.height = h;
-        st.encoder = original.enc.info.name.clone();
         st.target_kbps = initial_kbps;
         st.effective_kbps = initial_kbps;
         st.error = None;
@@ -667,7 +808,9 @@ fn run_pipeline(
             economy_idle_since = None;
             if economy.is_none() {
                 let eco_fps = s.fps.min(30);
-                match Layer::new(&d3d, LAYER_ECONOMY, VideoCodec::H264, ew, eh, eco_fps, ECONOMY_KBPS, false) {
+                // A 480p usa o mesmo tipo de encoder que já se provou funcionar na original.
+                let eco_mode = original.mode;
+                match Layer::new(&d3d, LAYER_ECONOMY, VideoCodec::H264, ew, eh, eco_fps, ECONOMY_KBPS, eco_mode) {
                     Ok(l) => {
                         shared.info.lock().unwrap().video[1] = Some(l.info());
                         shared.publish_info();
@@ -687,6 +830,7 @@ fn run_pipeline(
         if let Some(frame) = cap.next_frame(Duration::from_millis(wait_ms))? {
             w_src += 1;
             last_frame = Instant::now();
+            src = (frame.width, frame.height);
             if want_original || economy.is_some() {
                 let now = Instant::now();
                 let pts = now_us();
@@ -711,37 +855,28 @@ fn run_pipeline(
             };
             if let Some(why) = failure {
                 // Antes, o encoder de hardware podia travar em silêncio: a prévia congelava e a sala via
-                // 0 fps até reiniciar a transmissão. Agora ele é recriado na hora (e, se insistir em
-                // travar, troca para H.264 e depois para o encoder de software).
+                // 0 fps até reiniciar a transmissão. Agora ele é recriado na hora; se travar de novo em
+                // 90 s, sobe um degrau (auto → compatível → software 720p30).
                 stalls.retain(|t: &Instant| t.elapsed() < Duration::from_secs(90));
                 stalls.push(Instant::now());
-                let software = original.software || stalls.len() >= 3;
-                let codec = if stalls.len() >= 2 { VideoCodec::H264 } else { original.enc.info.codec };
-                tracing::warn!(
-                    "encoder {} {why}; recriando ({} em 90 s, {}{})",
-                    original.enc.info.name,
-                    stalls.len(),
-                    codec.name(),
-                    if software { ", software" } else { "" }
-                );
+                let mode = if stalls.len() >= 2 {
+                    stalls.clear();
+                    original.mode.next()
+                } else {
+                    original.mode
+                };
+                tracing::warn!("encoder {} (modo {}) {why}; recriando no modo {mode}", original.enc.info.name, original.mode);
                 let carry = original.last_nv12.clone();
-                let (fps, kbps) = (original.enc.config.fps, original.kbps);
+                let old_dims = (original.enc.config.width, original.enc.config.height);
+                let kbps = original.kbps;
                 drop(original);
-                original = Layer::new(&d3d, LAYER_ORIGINAL, codec, w, h, fps, kbps, software).or_else(|e| {
-                    tracing::warn!("recriar encoder falhou ({e:#}); usando software");
-                    Layer::new(&d3d, LAYER_ORIGINAL, VideoCodec::H264, w, h, fps, kbps, true)
-                })?;
-                if let Some(t) = carry {
+                original = build_original(&d3d, s, src, kbps, mode)?;
+                // A última imagem só serve se o tamanho não mudou (o modo software reduz para 720p).
+                if let Some(t) = carry.filter(|_| old_dims == (original.enc.config.width, original.enc.config.height)) {
                     original.pending = Some((t, now_us()));
                     original.pending_since = Some(Instant::now());
                 }
-                let vinfo = original.info();
-                shared.info.lock().unwrap().video[0] = Some(vinfo.clone());
-                shared.publish_info();
-                if let Some(ps) = shared.preview_sink.lock().unwrap().as_ref() {
-                    ps.info(&vinfo);
-                }
-                shared.stats.lock().unwrap().encoder = original.enc.info.name.clone();
+                announce_original(shared, &original, &d3d.adapter_key);
                 host.request_keyframe_immediate(LAYER_ORIGINAL);
             }
         }

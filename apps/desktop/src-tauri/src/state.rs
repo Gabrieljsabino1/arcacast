@@ -51,6 +51,8 @@ pub struct AppState {
     pub thumb_gpu: Mutex<Option<(D3D, Downscaler)>>,
     /// Ícones PNG (data URL) por caminho do executável.
     pub icons: Mutex<HashMap<String, Option<String>>>,
+    /// A sala de um amigo em que entramos pediu senha (nossa transmissão nela só aceita membros).
+    pub room_locked: AtomicBool,
     /// Pedidos de amizade recebidos nesta sessão (quem nos adicionou e ainda não está nos contatos).
     pub friend_requests: Mutex<Vec<FriendRequestEvent>>,
 }
@@ -266,6 +268,7 @@ impl AppState {
             thumb_gpu: Mutex::new(None),
             icons: Mutex::new(HashMap::new()),
             friend_requests: Mutex::new(Vec::new()),
+            room_locked: AtomicBool::new(false),
         })
     }
 

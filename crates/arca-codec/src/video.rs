@@ -62,6 +62,9 @@ pub struct EncoderConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate_bps: u32,
+    /// Configuração conservadora para GPUs/drivers antigos: sem modo de baixa latência e com bitrate
+    /// constante (alguns encoders antigos travam ou entregam só os primeiros quadros com LowDelayVBR).
+    pub compat: bool,
 }
 
 /// Um access unit codificado (Annex B para H.264/HEVC, OBUs para AV1).
@@ -241,7 +244,9 @@ impl HwEncoder {
         let is_async = if is_hw {
             let attrs = transform.GetAttributes()?;
             attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            if !config.compat {
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
             true
         } else if let Ok(attrs) = transform.GetAttributes() {
             let a = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
@@ -433,6 +438,13 @@ impl Drop for HwEncoder {
 }
 
 unsafe fn apply_codec_api(api: &ICodecAPI, config: &EncoderConfig) {
+    if config.compat {
+        let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32));
+        let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(config.bitrate_bps));
+        let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+        let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(config.fps.max(1) * 2));
+        return;
+    }
     let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
 
     // Tenta LowDelayVBR (ideal em AMD/Intel). Só cai para outros modos se o driver rejeitar LowDelayVBR!

@@ -25,6 +25,7 @@ Compartilhamento de tela + áudio granular por aplicativo em **salas P2P em grup
 - Dois amigos ambos atrás de CGNAT estrito, sem um terceiro participante com caminho direto, não recebem vídeo (por decisão de projeto, o vídeo não passa pelos relays públicos). A sala mostra um aviso nesse caso.
 - Testado em GPU AMD; NVIDIA e Intel ainda não foram validadas em hardware real.
 - A webcam ainda não foi testada com uma câmera real.
+- Se algo não funcionar, use **Ajustes → Copiar diagnóstico** e mande o texto para quem cuida do app.
 - O pedido de amizade só chega quando os dois estão com o ArcaCast aberto ao mesmo tempo (não há servidor guardando o pedido).
 
 ## Desenvolvimento e build

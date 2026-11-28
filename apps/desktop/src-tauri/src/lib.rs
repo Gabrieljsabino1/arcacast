@@ -2,6 +2,7 @@
 
 mod code;
 mod commands;
+mod logging;
 mod overlay;
 mod single_instance;
 mod state;
@@ -19,11 +20,7 @@ pub fn run() {
         return;
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,iroh=warn,noq=warn".into()),
-        )
-        .init();
+    logging::init();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -76,6 +73,7 @@ pub fn run() {
             commands::leave_room,
             commands::room_status,
             commands::set_room_policy,
+            commands::set_room_password,
             commands::start_host,
             commands::update_host,
             commands::stop_host,
@@ -98,6 +96,9 @@ pub fn run() {
             commands::remove_contact,
             commands::list_friend_requests,
             commands::check_update,
+            commands::log_ui,
+            commands::diagnostics,
+            commands::open_logs,
             commands::install_update,
             commands::get_auto_update,
             commands::set_auto_update,

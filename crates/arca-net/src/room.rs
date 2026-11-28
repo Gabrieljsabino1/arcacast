@@ -12,8 +12,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use arca_proto::{
     Codec, RoomMemberInfo, RoomMsg, RoomSnapshot, RoomStreamInfo, ALPN_ROOM, MAX_CONTROL, MAX_ROOM_STREAMS,
-    PROTOCOL_VERSION,
-};
+    PROTOCOL_VERSION, ERR_PASSWORD_REQUIRED, ERR_PASSWORD_WRONG};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -77,6 +76,20 @@ struct RoomHostInner {
     pending: Mutex<HashMap<EndpointId, (JoinRequest, oneshot::Sender<bool>)>>,
     participants: Mutex<HashMap<EndpointId, Arc<Participant>>>,
     events: mpsc::UnboundedSender<RoomHostEvent>,
+    /// Senha da sala (só fica na memória de quem hospeda).
+    password: Mutex<Option<String>>,
+    /// Erros de senha por pessoa: (quantidade, primeiro erro da janela).
+    pw_failures: Mutex<HashMap<EndpointId, (u32, std::time::Instant)>>,
+}
+
+/// Erros de senha permitidos por pessoa antes de bloquear, e por quanto tempo.
+const PW_MAX_FAILURES: u32 = 5;
+const PW_BLOCK: Duration = Duration::from_secs(600);
+
+fn same_secret(a: &str, b: &str) -> bool {
+    // Comparação em tempo constante (não revela quantos caracteres batem).
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Coordenador local quando este nó cria/hospeda uma sala.
@@ -100,6 +113,8 @@ impl RoomHost {
             pending: Mutex::new(HashMap::new()),
             participants: Mutex::new(HashMap::new()),
             events: tx,
+            password: Mutex::new(None),
+            pw_failures: Mutex::new(HashMap::new()),
         });
         (Self { inner }, rx)
     }
@@ -111,6 +126,35 @@ impl RoomHost {
         self.set_policy(policy);
         self.inner.active.store(true, Ordering::Release);
         self.broadcast_state();
+    }
+
+    /// Define ou remove a senha da sala (vazia = sem senha). Quem já entrou continua na sala.
+    pub fn set_password(&self, password: Option<String>) {
+        let pw = password.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+        *self.inner.password.lock().unwrap() = pw;
+        self.inner.pw_failures.lock().unwrap().clear();
+    }
+
+    pub fn has_password(&self) -> bool {
+        self.inner.password.lock().unwrap().is_some()
+    }
+
+    fn pw_blocked(&self, id: &EndpointId) -> bool {
+        let mut f = self.inner.pw_failures.lock().unwrap();
+        match f.get(id) {
+            Some((_, since)) if since.elapsed() > PW_BLOCK => {
+                f.remove(id);
+                false
+            }
+            Some((n, _)) => *n >= PW_MAX_FAILURES,
+            None => false,
+        }
+    }
+
+    fn pw_failed(&self, id: EndpointId) {
+        let mut f = self.inner.pw_failures.lock().unwrap();
+        let e = f.entry(id).or_insert((0, std::time::Instant::now()));
+        e.0 += 1;
     }
 
     pub fn is_open(&self) -> bool {
@@ -288,6 +332,35 @@ impl RoomHost {
             other => bail!("esperava Join, veio {other:?}"),
         };
 
+        // Sala com senha: quem acertar entra direto (sem pedir aceitação). Quem já entrou nesta sala
+        // (reconexão) não precisa digitar de novo.
+        let password = self.inner.password.lock().unwrap().clone();
+        if let Some(pw) = password.filter(|_| !self.inner.approved.lock().unwrap().contains(&id)) {
+            if self.pw_blocked(&id) {
+                conn.close(9u32.into(), b"muitas tentativas de senha - espere 10 minutos");
+                return Ok(());
+            }
+            write_room(&mut send, &RoomMsg::PasswordRequired { wrong: false }).await?;
+            match tokio::time::timeout(Duration::from_secs(30), read_room(&mut recv)).await {
+                Ok(Ok(RoomMsg::Password(p))) if same_secret(p.trim(), &pw) => {
+                    self.inner.pw_failures.lock().unwrap().remove(&id);
+                    self.inner.approved.lock().unwrap().insert(id);
+                }
+                Ok(Ok(RoomMsg::Password(_))) => {
+                    self.pw_failed(id);
+                    tracing::info!("sala: senha incorreta de {}", id.fmt_short());
+                    let _ = write_room(&mut send, &RoomMsg::PasswordRequired { wrong: true }).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    conn.close(10u32.into(), b"senha incorreta");
+                    return Ok(());
+                }
+                _ => {
+                    conn.close(10u32.into(), b"senha necessaria");
+                    return Ok(());
+                }
+            }
+        }
+
         let needs_ok = !self.inner.approved.lock().unwrap().contains(&id)
             && match self.policy() {
                 JoinPolicy::Open => false,
@@ -419,6 +492,7 @@ impl RoomClient {
         name: String,
         color: String,
         decoders: Vec<Codec>,
+        password: Option<String>,
         mut on_pending: impl FnMut() + Send,
     ) -> Result<(Self, mpsc::UnboundedReceiver<RoomClientEvent>)> {
         let conn = tokio::time::timeout(Duration::from_secs(20), ep.connect(room_id, ALPN_ROOM))
@@ -429,6 +503,18 @@ impl RoomClient {
         write_room(&mut send, &RoomMsg::Join { version: PROTOCOL_VERSION, name, color, decoders }).await?;
 
         let mut first = read_room(&mut recv).await;
+        if matches!(first, Ok(RoomMsg::PasswordRequired { .. })) {
+            let Some(p) = password.filter(|p| !p.trim().is_empty()) else {
+                conn.close(0u32.into(), b"bye");
+                bail!("{ERR_PASSWORD_REQUIRED}");
+            };
+            write_room(&mut send, &RoomMsg::Password(p)).await?;
+            first = read_room(&mut recv).await;
+            if matches!(first, Ok(RoomMsg::PasswordRequired { .. })) {
+                conn.close(0u32.into(), b"bye");
+                bail!("{ERR_PASSWORD_WRONG}");
+            }
+        }
         if matches!(first, Ok(RoomMsg::Pending)) {
             on_pending();
             first = read_room(&mut recv).await;
@@ -516,6 +602,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn password_room_asks_checks_and_blocks_after_failures() {
+        let ep_owner = bind(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await.unwrap();
+        let ep_a = bind(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await.unwrap();
+        let ep_b = bind(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await.unwrap();
+        let (room, _ev) = RoomHost::new(ep_owner.id(), "Owner".into(), "#FF5500".into());
+        room.open(JoinPolicy::AskAll);
+        room.set_password(Some(" segredo ".into()));
+        let (room_srv, ep_srv) = (room.clone(), ep_owner.clone());
+        let srv = tokio::spawn(async move {
+            while let Some(inc) = ep_srv.accept().await {
+                let r = room_srv.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = inc.await {
+                        let _ = r.handle_connection(conn).await;
+                    }
+                });
+            }
+        });
+        let join = |ep: Endpoint, pw: Option<&str>| {
+            let (owner, pw) = (ep_owner.id(), pw.map(String::from));
+            async move { RoomClient::connect(&ep, owner, "A".into(), "#fff".into(), vec![Codec::H264], pw, || {}).await }
+        };
+
+        let e = join(ep_a.clone(), None).await.err().expect("sem senha não entra").to_string();
+        assert_eq!(e, ERR_PASSWORD_REQUIRED);
+        let e = join(ep_a.clone(), Some("errada")).await.err().expect("senha errada não entra").to_string();
+        assert_eq!(e, ERR_PASSWORD_WRONG);
+        // Senha certa entra direto, mesmo com "todos pedem para entrar" (espaços nas pontas não contam).
+        let (client, _rx) = join(ep_a.clone(), Some("segredo ")).await.expect("senha certa entra");
+        assert!(client.snapshot().unwrap().members.iter().any(|m| m.id == *ep_a.id().as_bytes()));
+
+        // Depois de 5 erros, nem a senha certa entra (bloqueio de 10 min).
+        for _ in 0..5 {
+            assert!(join(ep_b.clone(), Some("x")).await.is_err());
+        }
+        assert!(join(ep_b.clone(), Some("segredo")).await.is_err());
+        srv.abort();
+    }
+
+    #[tokio::test]
     async fn shared_room_supports_two_concurrent_streams_and_rejects_third() {
         let k_owner = iroh::SecretKey::generate();
         let k_a = iroh::SecretKey::generate();
@@ -547,6 +673,7 @@ mod tests {
             "Alice".into(),
             "#6EA8FE".into(),
             vec![Codec::H264, Codec::Av1],
+            None,
             || {},
         )
         .await
@@ -557,6 +684,7 @@ mod tests {
             "Bob".into(),
             "#7EE0B5".into(),
             vec![Codec::H264], // Sem AV1/HEVC -> interseção deve ser só H.264!
+            None,
             || {},
         )
         .await
