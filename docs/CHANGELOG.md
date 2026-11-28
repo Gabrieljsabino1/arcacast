@@ -1,0 +1,78 @@
+# Changelog & Registro de Engenharia — ArcaCast
+
+Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz).
+
+## v1.0.0 (2026-11-28) — primeira versão no GitHub
+- **Atualização automática pelo GitHub** (mesmo esquema da Babi): o app procura versão nova 6 s depois de abrir e a cada 4 h. Fora de uma sala, mostra a versão nova com contagem de 8 s e instala sozinho (ou "Depois"); dentro de uma sala nunca atualiza, só mostra o selo "ATUALIZAÇÃO x.y.z" na barra de título. Em Ajustes: "Procurar agora" e "Atualizar sozinho / Só avisar". O pacote só é instalado se a assinatura Ed25519 e o SHA-256 publicado no `latest.json` conferirem.
+- **Instalador com a cara do ArcaCast:** imagens próprias (lateral e cabeçalho com o emblema, a malha P2P e o laranja do app), ícone do app, instalação por usuário (sem pedir administrador) e em português.
+- **Botão "Parar minha tela":** ícone em preto, como o texto.
+- Versão **1.0.0** (protocolo continua v4; conecta com 0.4.x e 0.5.x).
+
+## v0.5.0 (2026-11-28)
+- **Correção (prévia parada e 0 fps sem espectadores):** a camada original deixava de ser codificada quando o app achava que ninguém estava olhando (sem espectadores e sem a assinatura da prévia). A prévia congelava no primeiro quadro, a telemetria mostrava 0 fps / 0 Mbps mesmo com a tela mudando, e quem entrava esperava o encoder voltar. Agora a transmissão codifica sempre enquanto existe; com a tela parada o custo é quase zero, porque a captura só entrega quadro quando algo muda (até o mouse). A prévia também se reassina sozinha se parar de receber quadros, e um "parar prévia" atrasado de um bloco antigo não desliga mais a prévia nova (token por assinatura).
+- **Repasse obrigatório:** a sala é uma árvore (cada espectador repassa a tela para até 2 amigos), então deixar cada um desligar o repasse jogava todo o upload em quem transmite. A opção "Ajudar a redistribuir" saiu da interface e o repasse é automático. Quem não serve de ponte fica de fora sozinho: espectador em 480p não recebe filhos e quem não tem caminho direto não vira candidato.
+- **Correção (encoder travado):** o encoder de hardware às vezes parava de pedir quadros sem avisar (fila assíncrona do MFT travada ou `MEError` ignorado). A prévia congelava e a sala via 0 fps / 0 Mbps até reiniciar a transmissão. Agora o `HostSession` detecta o travamento (2,5 s sem aceitar ou devolver quadros) e recria o encoder na hora; se travar de novo em 90 s, troca para H.264 e depois para o encoder de software. `MEError` do MFT também dispara a recriação.
+- **Webcam como transmissão:** nova aba **Câmera** em "Compartilhar tela". A câmera entra no mesmo pipeline da tela (Media Foundation Source Reader → textura BGRA → NV12 na GPU → encoder), na maior resolução até 1080p e no maior fps até 60. Conta como uma das 2 transmissões da sala.
+- **Pedido de amizade:** **Adicionar amigo** envia um pedido; quem recebe vê **Pedidos de amizade** no Hub (ou um aviso fora dele) com **Aceitar / Recusar**. Ao aceitar, os dois passam a se ver. Quem enviou vê "Pedido enviado" e, com o outro online, "Pedido entregue · aguardando aceitar". Recusados não voltam a aparecer.
+- **PiP por transmissão:** cada tela da sala ganha **Abrir em janela separada**: uma janela própria, sempre no topo, que pode ir para outro monitor (ex.: uma tela no monitor 1 e a outra no monitor 2). Fechar a janela devolve a tela para a sala.
+- **PiP fácil de arrastar:** barra fina no topo ("Arraste para mover") e o vídeo inteiro arrasta a janela, tanto no PiP da sala quanto nas janelas separadas.
+- **Áudio por app:** a lista mostra todos os apps com janela aberta, mesmo sem tocar nada (antes só apareciam os que estavam tocando). Ordem alfabética estável, e o WebView2 do próprio ArcaCast não aparece mais.
+- **Botões:** ações de destaque secundário (Parar minha tela, Fechar tudo, Encerrar, "2 telas lado a lado") agora são brancas com texto preto (ícone vermelho nas de encerrar), no lugar do fundo translúcido com texto vermelho. O botão de participantes e o selo "SALA ABERTA" seguem como antes.
+- **"Quem pode entrar"** na sala: opção encurtada para "Contatos entram, outros pedem".
+- **Sons:** cliques em botões não fazem mais som; continuam os sons de sala, transmissão, pedidos e erros.
+- **Sua tela na sala:** o bloco da sua transmissão mostra "AO VIVO · NINGUÉM ASSISTINDO AINDA" ou quantos estão assistindo.
+- Protocolo continua **v4** (sem mudança no fio); 0.4.x e 0.5.x se conectam.
+
+## v0.4.0 (2026-11-28)
+- **Correção (tela preta após CGNAT):** espectador que só conseguia caminho UDP direto depois da janela de *hole punching* (3,2 s) voltava a receber vídeo, mas ninguém pedia keyframe, e a tela ficava preta até o próximo GOP (~3 s). Agora `send_video` pede keyframe sempre que descarta quadros de alguém em `resync`.
+- **Rede ligada ao ping (RTT):**
+  - Janela de reordenação do receptor passou de 35 ms fixos para `1,5 × RTT + 25 ms` (60–350 ms), segurando até 24 quadros. Menos congelamentos e pedidos de keyframe por quadros que só aguardavam retransmissão.
+  - Prazo de envio por quadro: `max(450 ms, 3 × RTT)` até 900 ms.
+  - Quadro mais antigo agora tem prioridade no envio (antes o mais novo furava a fila e o anterior chegava atrasado).
+- **ABR por espectador:** quando só uma minoria da sala está com a conexão ruim, apenas esses espectadores vão para 480p automaticamente (aviso `480p · AUTO` + botão **Voltar para original**); o bitrate de todos só cai quando a maioria congestiona. Volta sozinho para a original após 30 s estáveis (com recuo progressivo até 240 s).
+- **Nova animação de abertura (~3,3 s):** traço do logo, ponto que cai e pulsa, malha P2P com pacotes, letras em cascata, barra segmentada de status e íris revelando o Hub. A barra de título continua clicável durante a abertura, e a animação respeita "Efeitos de animação" desligados no Windows.
+- **Protocolo v4** (nova mensagem `Control::LayerChanged`). Todos na sala precisam estar na 0.4.x.
+- **Documentação:** `CLAUDE.md`, `README.md` e `docs/ARCHITECTURE.md` revisados e sincronizados com a versão; changelog em ordem.
+
+## v0.3.2 (2026-11-27)
+- **Prévia instantânea e fix AMD MFT:** desbloqueio `MF_TRANSFORM_ASYNC_UNLOCK` em hardware, `ICodecAPI` aplicado só antes de `SetOutputType`, cache de `last_idr`/`last_nv12` para janelas estáticas e fila `pendingChunks` no `VideoPlayer`. A prévia abre praticamente na hora (antes ~30–50 s; observado em teste local).
+- **Modos simplificados de transmissão:** *Navegação/Leitura*, *Games* e *Filmes* + seletor de *Qualidade* (`720p`, `1080p`, `Nativa`) visível por padrão, com *Opções avançadas* para telemetria e ajustes finos.
+- **Ícones e editor de avatar:** novos vetores para *Gato*, *Foguete* e *Planeta*; o seletor abre clicando na foto de perfil (ícone de lápis).
+- **Áudio de UI:** clique tátil (`bandpass tap` + `sine thock` de 12 ms), volume padrão **50 %**.
+- **Ordem dos monitores:** o principal aparece primeiro como `Monitor 1 · Principal`.
+- **Animação de entrada** alongada para 2,45 s (substituída na v0.4.0).
+
+## v0.3.1 (2026-11-27)
+- **Instância única no Windows:** `single_instance.rs` com Mutex + Event (`CreateMutexW` / `CreateEventW`). Abrir o atalho de novo foca a janela existente em vez de criar processos e ícones duplicados na bandeja.
+- **Escolha ao fechar (`×` / `Alt+F4`):** `CloseModal.tsx` e preferência `close_action` (`ask` | `tray` | `quit`) em `store.json` e Ajustes.
+- **Sons de feedback (`sfx.ts`):** Web Audio API para cliques, criar/entrar/sair de sala, amigos entrando/saindo, início/fim de transmissão, pedidos e erros, com volume e mudo em Ajustes.
+- **Ícones de perfil (`avatars.tsx`):** 12 ícones sincronizados via P2P junto à cor do perfil, sem backend.
+- **Animações de UI:** abertura do app, pulso de radar ao conectar e entrada em salas.
+- **Documentação:** `CLAUDE.md` na raiz com a arquitetura e o racional das mudanças.
+
+## v0.3.0 (2026-11-27)
+- **Salas em grupo estilo Discord (`ALPN_ROOM` + `Room.tsx`):** qualquer membro pode iniciar/parar transmissão sem derrubar a sala; **até 2 transmissões simultâneas** lado a lado ou em foco.
+- **Prévia do host em 60 FPS:** o snapshot JPEG de 1 FPS na CPU (que causava *stall* `Map(READ)` na GPU) virou stream WebCodecs alimentado pelo `HwEncoder`, com opção de ocultar a prévia e pausa automática na bandeja.
+- **Otimizações de hardware:**
+  - Encode da camada `original` sob demanda (parado sem espectadores e sem prévia).
+  - Miniaturas reduzidas na GPU (`ID3D11VideoProcessor` → `480×270`), copiando ~500 KB em vez de 8–33 MB.
+  - Cache de 2,5 s para `ProcessTable` no medidor de sessões de áudio.
+  - Janela `overlay` criada só durante transmissões, com cálculo físico de DPI.
+  - Build release com `lto = "thin"`, `codegen-units = 1` e `strip = "symbols"`.
+- **Rede P2P, CGNAT e banda:**
+  - Bloqueio de vídeo pelos relays públicos da n0 + redirecionamento para participantes da sala como ponte P2P anti-CGNAT.
+  - Cálculo correto de `relay_slots` livres na árvore de redistribuição.
+  - Cooldown de keyframe (1,2 s) contra *Keyframe Storms*.
+  - Envio concorrente com deadline (`SendStream::reset`) e recepção com janela de reordenação, sem Head-of-Line blocking.
+  - Troca `ORIGINAL ↔ 480p` via `Control::SetLayer` sem reconectar, DTX de áudio e ABR AIMD.
+- **Multi-GPU e áudio:** NVIDIA NVENC e Intel QuickSync + fallback H.264 por software + negociação de codec na sala + reconexão do `AudioPlayer` ao trocar a saída padrão + permissão `allow-outer-position` no PiP.
+
+## v0.2.0
+- Seletor de fonte sem rolagem lateral, com **miniaturas** de janelas e monitores.
+- Layout revisado (botões cortados e elementos sem sentido corrigidos).
+- **Feedback de transmissão:** indicador sutil `AO VIVO` sobre a janela transmitida (excluído da própria captura) e status em tempo real.
+- **Controle de entrada estilo call:** aceitar/recusar pedidos, expulsar, políticas de entrada.
+- **Qualidade ao vivo:** quem transmite muda a qualidade sem parar; quem assiste escolhe `ORIGINAL` ou `480p`.
+
+## v0.1.0
+- Primeira versão funcional: captura WGC + encode por hardware (Media Foundation), áudio por aplicativo (WASAPI Process Loopback) em Opus, P2P via `iroh` (QUIC) com árvore de redistribuição, UI Tauri + React com decodificação WebCodecs. Medições iniciais em `docs/M0-RESULTS.md`.

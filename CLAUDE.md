@@ -1,0 +1,117 @@
+# CLAUDE.md — Guia de Contexto e Decisões Técnicas do ArcaCast
+
+Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.0.0)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
+
+> **Regra de handoff:** toda mudança relevante atualiza **este arquivo** (o porquê) e o **`docs/CHANGELOG.md`** (o quê, versão mais nova no topo). Antes de mexer, leia os dois e confirme o estado real compilando e testando (comandos na seção 4).
+
+---
+
+## 1. Propósito e Regras de Ouro do Projeto
+- **O que é:** Aplicativo desktop P2P (Windows 10 2004+ / Windows 11) para compartilhamento de tela em grupo + isolamento granular de áudio por aplicativo, criado para substituir o screen share do Discord entre amigos (~10–15 pessoas).
+- **Custo Zero / Sem Backend Próprio:** Nenhuma conta, banco de dados central ou servidor TURN/SFU pago. Identidade = chave local `ed25519` (`EndpointId` do `iroh`). Sinalização inicial via DNS/relays gratuitos da n0; **mídia sempre P2P direta ou via árvore P2P entre os próprios participantes**.
+- **Autonomia:** o usuário final não deve precisar criar conta, abrir porta no roteador nem configurar nada fora do app.
+
+---
+
+## 2. Histórico de Modificações (v0.2 → v1.0.0) e Por Que Foram Feitas
+
+### A. Prévia Local do Host em 60 FPS (Zero-Copy) & Corte de Carga em GPU/CPU (v0.3.0)
+- **Problema na v0.2:** A prévia de quem transmitia era gerada a **1 FPS** copiando a textura nativa inteira (8–33 MB) para RAM com `CopyResource` + `Map(D3D11_MAP_READ)` síncrono dentro da thread crítica `arca-video`, com downscale e JPEG na CPU e Base64 via JSON IPC. Retorno visual travado e *pipeline stalls* de GPU a cada 1 s.
+- **Solução (`crates/arca-engine/src/host.rs`, `src-tauri/src/commands.rs`, `src/views/Room.tsx`):**
+  - Removido o `Downscaler` da thread de captura/encode.
+  - Os pacotes já codificados pelo `HwEncoder` vão via `HostPreviewSink` → `Channel<Response>` binário para o `VideoPlayer` WebCodecs local (60 FPS decodificados por GPU).
+  - Botão **Ocultar prévia** e desligamento automático da prévia quando a janela vai para a bandeja (`window-visibility = false`).
+  - ~~Encode `original` sob demanda~~ (removido na v0.5.0): pausar o encoder sem espectadores e sem prévia fazia a prévia congelar e a telemetria mostrar 0 fps com a tela mudando. Hoje a camada original é codificada sempre enquanto a transmissão existe; a camada 480p continua sob demanda.
+
+### B. Miniaturas, Processos de Áudio e Overlay `AO VIVO` (v0.3.0)
+- **Miniaturas em GPU (`crates/arca-capture/src/video/snapshot.rs` + `src/views/Setup.tsx`):** `Downscaler` usa `ID3D11VideoProcessor` para reduzir a `480×270` (~500 KB) **antes** do `Map(READ)` (fallback CPU automático), reaproveita `D3D + Downscaler` em `AppState.thumb_gpu`, e o Setup captura sequencialmente só a aba visível (`Janelas` ou `Telas`).
+- **Cache da Tabela de Processos (`crates/arca-capture/src/process.rs` + `audio/sessions.rs`):** `ProcessTable::cached()` mantém o snapshot por 2,5 s (atualiza na hora se surgir um PID inédito) em vez de `CreateToolhelp32Snapshot` a cada 350 ms.
+- **Overlay sob demanda + DPI (`src-tauri/src/overlay.rs`):** a janela `overlay` só existe durante a transmissão (antes ficava 24/7, ~60–120 MB), usa `scale_factor()` físico e só chama `set_position`/`emit_to` quando algo muda.
+
+### C. Salas em Grupo Multi-Streamer (até 2 transmissões simultâneas) (v0.3.0)
+- **Por que:** no Discord o grupo fica numa sala onde qualquer um pode puxar a transmissão (ou 2 transmitirem juntos) sem trocar de código.
+- **Como (`crates/arca-proto`, `crates/arca-net/src/room.rs`, `src/views/Room.tsx`):**
+  - ALPN `arcacast/room/1` (`RoomHost` / `RoomClient`) coordena membros, aprovação de entrada (`Open` / `ContactsOrAsk` / `AskAll`), `common_codecs` e até **`MAX_ROOM_STREAMS = 2`** transmissões.
+  - O vídeo nunca passa pelo coordenador: cada streamer serve seu próprio `MediaHost` P2P. O campo `origin: [u8; 32]` em `Control::Hello` permite que um nó transmita e repasse streams de amigos na mesma porta QUIC (`AppState.viewers: HashMap<EndpointId, ViewerEntry>`).
+  - **Parar minha tela** encerra só o `HostSession` (continua na sala); **Fechar/Sair** desconecta. Visualização **lado a lado** ou foco individual.
+
+### D. Rede P2P, CGNAT Brasileiro e Consumo de Banda (v0.3.0, ajustado na v0.4.0)
+- **Bloqueio de vídeo em relay público + ponte anti-CGNAT (`crates/arca-net/src/media.rs`):** depois da janela de *hole punching* (`HOLEPUNCH_GRACE = 3,2 s`), `is_relay_blocked()` pausa a mídia pelo relay da n0 e redireciona (`Control::Redirect`) o espectador para outro participante com caminho UDP direto. Antes, em CGNAT simétrico o app tentava mandar 7–12 Mbps por um relay nos EUA.
+  - *v0.4.0:* quem estava bloqueado e consegue caminho direto depois do prazo agora **pede keyframe na hora** (antes ficava com tela preta até o próximo GOP, ~3 s).
+- **`relay_slots` na árvore (*v0.5.0: obrigatório, `AUTO_RELAY_SLOTS = 2` em `commands.rs`*):** a sala só escala para 10–15 pessoas se os espectadores repassarem; com a opção desligada por todos, o upload inteiro caía em quem transmite. Não há mais escolha na UI; `Store.relay_slots` ficou só para ler arquivos antigos. `ViewerSlot::free_slots()` subtrai filhos diretos ativos; repassadores nunca aceitam acima de `max_direct`.
+- **Anti-Keyframe Storm:** `KEYFRAME_COOLDOWN = 1,2 s` (exceto pedidos forçados por troca de formato/camada).
+- **Envio sem Head-of-Line Blocking:** `video_writer` manda até 4 quadros concorrentes, cada um num stream QUIC, e faz `reset` do que passar do prazo.
+  - *v0.4.0:* o prazo agora é `max(450 ms, 3 × RTT)` até 900 ms, e o **quadro mais antigo tem prioridade** (antes o mais novo tinha, o que fazia o anterior chegar por último ou estourar o prazo sob congestionamento).
+- **Janela de reordenação no receptor:** *v0.4.0:* `1,5 × RTT + 25 ms`, entre 60 e 350 ms, recalculada a cada 0,5 s, segurando até 24 quadros. Os 35 ms fixos da v0.3 descartavam quadros que só esperavam uma retransmissão QUIC (≥ 1 RTT), causando congelamentos e pedidos de keyframe em internet real.
+- **Troca `ORIGINAL ↔ 480p` ao vivo (`Control::SetLayer`) + DTX de áudio:** na mesma conexão QUIC, sem reconectar; `audio_loop` suprime pacotes após 5 frames de silêncio digital (100 ms).
+- **ABR em dois níveis (`AbrController` em `crates/arca-engine/src/host.rs`) — *reescrito na v0.4.0*:**
+  - O vídeo é codificado uma vez só; na v0.3, um único espectador com Wi-Fi ruim derrubava o bitrate de todos.
+  - Agora, se **a minoria** dos espectadores diretos (numa sala com 2+) mostra congestionamento (RTT > 2,1× o mínimo + 45 ms, ≥ 3 descartes/s ou > 6 quadros atrasados) por 2 s seguidos, **só eles** vão para 480p (`MediaHost::auto_set_layer` + `Control::LayerChanged { auto: true }`). A UI deles mostra `480p · AUTO` e um aviso com **Voltar para original**.
+  - Se **a maioria** (ou o único espectador) congestiona, o gargalo provavelmente é o upload de quem transmite: reduz o bitrate da original (−18 %/s até 35 % do alvo, sobe `alvo/12` após 3 s limpos).
+  - Quem foi rebaixado volta para a original após 30 s limpos (60, 120, 240 s nas vezes seguintes). Escolha manual do espectador é respeitada por 90 s. Repassadores com filhos nunca são rebaixados (os filhos dependem da camada original repassada).
+
+### E. Compatibilidade Multi-GPU (AMD / NVIDIA / Intel) e Hot-Swap de Áudio (v0.3.0)
+- **`crates/arca-codec/src/video.rs`:** tenta `LowDelayVBR` → `PeakConstrainedVBR` → `UnconstrainedVBR` → `CBR` (o NVENC rejeita `LowDelayVBR` em vários drivers), injeta `MF_MT_MPEG_SEQUENCE_HEADER` (SPS/PPS) em keyframes H.264 quando necessário e cai para o **encoder H.264 de software do Windows** se não houver hardware. Se entrar alguém sem AV1/HEVC, cai para H.264.
+- **`crates/arca-capture/src/audio/render.rs`:** `AudioPlayer` monitora `AUDCLNT_E_DEVICE_INVALIDATED` e o endpoint padrão a cada 1,5 s, reabrindo o áudio quando o espectador troca de fone/caixa.
+- ⚠️ Só AMD foi testada em hardware real até agora; NVIDIA e Intel seguem sem validação.
+
+### F. Instância Única, Modal ao Fechar, Sons e Ícones de Perfil (v0.3.1)
+- **Instância única (`src-tauri/src/single_instance.rs`):** Mutex + Event nomeados (`Local\ArcaCast_SingleInstance_*`); abrir de novo foca a janela existente. Respeita `ARCA_PROFILE` para testes multi-instância.
+- **Escolha ao fechar (`CloseAction` em `store.rs` + `CloseModal.tsx`):** `×`/`Alt+F4` pergunta entre **Minimizar nos ícones ocultos** e **Fechar tudo**, com "Lembrar minha escolha" editável em **Ajustes**.
+- **Sons (`src/sfx.ts`):** Web Audio API sem arquivos externos (sala, amigos, transmissão, pedidos, erros), volume/mute em Ajustes. *v0.5.0:* o som de clique em botões foi removido a pedido do dono do projeto; não reintroduzir.
+- **Ícones de perfil (`src/avatars.tsx`):** 12 ícones codificados junto à cor (`"#FF5500:astronaut"`), propagados via P2P sem quebrar `store.json` antigo.
+
+### G. Prévia Instantânea, Modos Simplificados e Ajustes de UX (v0.3.2)
+- **Fix AMD + prévia instantânea (`crates/arca-codec/src/video.rs`, `crates/arca-engine/src/host.rs`, `src/player.ts`):** em GPUs AMD (ex.: RX 9070 XT), reaplicar `ICodecAPI` após `SetOutputType`/`SetInputType` ou não forçar `MF_TRANSFORM_ASYNC_UNLOCK` travava a fila `METransformNeedInput` (0 fps). O `HwEncoder` desbloqueia `MF_TRANSFORM_ASYNC_UNLOCK` em MFTs de hardware e aplica `ICodecAPI` só antes de `SetOutputType`. O `HostSession` codifica o quadro #0 na abertura, guarda `last_idr` + `last_nv12` (reemite keyframe em janela estática) e o `VideoPlayer` enfileira pacotes durante o `await` do `VideoDecoder`. A abertura da prévia caiu de ~30–50 s para praticamente instantânea (observado em teste local; não há medição automatizada).
+- **Modos simplificados (`Navegação/Leitura`, `Games`, `Filmes`)** em `Setup.tsx`/`Room.tsx`, seletor de Qualidade (`720p`, `1080p`, `Nativa`) sempre visível, telemetria e sliders atrás de **Opções avançadas**.
+- **Avatar:** `cat`, `rocket`, `planet` redesenhados com `<mask>`; seletor abre ao clicar na foto (badge de lápis).
+- **Som de clique** (`bandpass` + grave de 12 ms) e volume padrão **50 %**.
+- **Monitor principal primeiro** (`crates/arca-capture/src/video/targets.rs`).
+
+### H. v0.4.0 — Rede ligada ao RTT, ABR por espectador e nova abertura
+- Itens de rede e ABR detalhados na seção **D** (marcados *v0.4.0*).
+- **`PROTOCOL_VERSION = 4`** por causa da nova mensagem `Control::LayerChanged`. Versões diferentes recusam a conexão com "atualize o ArcaCast" (todos na sala precisam da mesma versão).
+- **Nova animação de abertura (`src/components/BootSplash.tsx` + seção "Abertura" de `styles.css`, ~3,3 s):** grade de pontos com varredura, "A" desenhado em traço e preenchido, ponto laranja que cai e pulsa, anéis de sinal, malha P2P (nós em órbita, linhas e pacotes indo e voltando), letras com desfoque em cascata, barra segmentada com status (`INICIANDO NÓ P2P` → `ENCODER DE HARDWARE` → `PRONTO`) e íris abrindo a partir do emblema para revelar o Hub. Só CSS (`transform`/`opacity`/`stroke`), a barra de título fica clicável, e com "Efeitos de animação" do Windows desligados vira um fade de ~0,5 s. Tempos em `BOOT_REVEAL_MS` / `BOOT_TOTAL_MS`.
+  - Decisão do dono do projeto: a abertura longa é parte da identidade do app; manter entre 2,5 e 3,5 s.
+
+### I. v0.5.0 — Encoder que não trava, webcam, pedidos de amizade e PiP por tela
+- **Watchdog do encoder (`Layer::stalled` em `crates/arca-engine/src/host.rs`):** em uso real a transmissão às vezes ficava em 0 fps / 0 Mbps com a fonte gerando quadros (o MFT assíncrono parava de emitir `METransformNeedInput`, ou emitia `MEError`, que era ignorado). Agora, se um quadro espera o encoder aceitar por mais de 2,5 s, ou quadros entram sem nenhum sair por mais de 2,5 s, a camada é recriada na hora com a última textura NV12 (prévia e espectadores voltam com keyframe). 2º travamento em 90 s → H.264; 3º → encoder de software (`HwEncoder::new_software`). A camada 480p travada é descartada e recriada no ciclo seguinte. O `event_loop` do encoder trata `MEError`. "Entrou sem sair" só conta se entraram quadros novos depois, porque alguns encoders seguram 1 quadro com a tela parada.
+- **Webcam (`crates/arca-capture/src/video/camera.rs`):** `CaptureTarget::Camera { id, name }` (id = link simbólico do dispositivo). `VideoSource` escolhe entre WGC e câmera; o `CameraCapture` lê com Source Reader numa thread própria (RGB32 via `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING`) e sobe para uma textura BGRA, então o resto do pipeline não muda. Sem miniatura no Setup (abrir a câmera a cada atualização acenderia a luz dela). ⚠️ Não há webcam na máquina de desenvolvimento: só a listagem foi testada.
+- **Pedidos de amizade (`crates/arca-net/src/presence.rs` + `state.rs`/`commands.rs`), sem mudar o protocolo:** quem não é contato tem a conexão fechada com o motivo `not a contact`; quem discou percebe isso e marca `PeerState::awaiting` (pedido entregue). O receptor guarda os pedidos em `AppState.friend_requests` (`list_friend_requests` / `respond_friend_request`); aceitar = adicionar de volta, recusar = `Store.ignored`. `Contact.confirmed` (`serde(default = true)` para contatos antigos) vira `true` na primeira conexão completa; enquanto for `false`, a UI mostra "Pedido enviado".
+- **PiP por transmissão (`src/views/PipWindow.tsx`, `Room.tsx`):** janela `pip-<código>` criada pelo frontend (`WebviewWindow`, sem bordas, sempre no topo) que reabre a recepção daquela tela; a sala tira a tela da grade e mostra "Trazer de volta". Ao fechar a janela, a recepção dela é parada antes de o bloco da sala reconectar. `capabilities/default.json` inclui `pip-*` e `core:webview:allow-create-webview-window`. Arrastar: `src/windowDrag.ts` (`startDragging` no mousedown fora de controles).
+- **Áudio por app (`audio/sessions.rs`):** inclui apps com janela visível (o process loopback funciona antes de o app tocar) e exclui descendentes do próprio processo (o WebView2 do ArcaCast).
+- **Prévia sempre viva:** o encoder original nunca pausa (ver seção A). `subscribe_host_preview`/`stop_host_preview` recebem um token; um `stop` de um bloco de prévia antigo não desliga a assinatura nova. O `LocalPreviewTile` se reassina se ficar 2 s sem quadros enquanto o host reporta fps > 0.
+- **Repasse obrigatório:** ver seção D (`AUTO_RELAY_SLOTS`).
+- **UX:** botões de destaque secundário são brancos com texto preto (`.btn.light`, `.btn.on-btn`, `.btn.danger` com ícone vermelho). O dono do projeto vetou fundo translúcido com texto colorido ("cara de feito por IA") e também texto laranja/vermelho no botão branco. Não mexer em elementos que ele não pediu (ex.: `.icon-btn.on` de participantes ficou como era).
+
+### J. v1.0.0 — Atualização pelo GitHub e instalador próprio
+- **Por que:** o dono do projeto quer distribuir pelo GitHub (1.0.0, depois 1.0.1, 1.1.0...) e que os amigos recebam as versões sozinhos, como na Babi e no Symbiosis. Como todos na sala precisam de protocolo compatível, atualizar sozinho também evita a sala "rachar" entre versões.
+- **Como (`src-tauri/src/updater.rs`, cópia do esquema da Babi):** `tauri-plugin-updater` lê `https://github.com/consolelogkyo/arcacast/releases/latest/download/latest.json`. Duas verificações: assinatura Ed25519 (chave pública em `tauri.conf.json > plugins.updater.pubkey`) e SHA-256 do `latest.json` (adicionado por `scripts/add-sha256.mjs`). Instalação `passive` (o NSIS fecha e reabre o app).
+- **Quando (`App.tsx` + `components/UpdateModal.tsx`):** procura 6 s depois de abrir e a cada 4 h. Fora de sala, com "Atualizar sozinho" (padrão, `Store.auto_update`), abre o aviso com contagem de 8 s e instala; "Depois" adia até reabrir o app. **Nunca atualiza dentro de uma sala** (derrubaria a transmissão de todo mundo); lá só aparece o selo na barra de título.
+- **Publicação de versões:** só o dono do projeto publica. O procedimento e a localização da chave de assinatura ficam em `RELEASE.local.md` na máquina dele (ignorado pelo git, nunca no repositório). Não documente esse processo em arquivos versionados.
+- **Instalador:** NSIS por usuário (sem administrador), em português, ícone do app e imagens `src-tauri/installer/sidebar.bmp` (164×314) e `header.bmp` (150×57), geradas por `installer/make-images.ps1` (System.Drawing; rode de novo se mudar a marca).
+
+---
+
+## 3. Invariantes para Modificações Futuras (NÃO QUEBRAR)
+1. **Nunca faça `Map(D3D11_MAP_READ)` de texturas full-res dentro da thread `arca-video`.** Use o bitstream já codificado para prévias ou o `Downscaler` em GPU (`480×270`) fora do caminho crítico.
+2. **Nunca envie vídeo contínuo quando `!arca_net::is_direct(&conn)` após `HOLEPUNCH_GRACE`.** Os relays públicos da n0 servem só para sinalização/controle e *hole punching*.
+3. **Mantenha a compatibilidade do `store.json` (`#[serde(default)]`)** em `%APPDATA%\ArcaCast\store.json` para não apagar contatos.
+4. **Confira permissões Tauri v2 em `apps/desktop/src-tauri/capabilities/default.json`** ao usar `@tauri-apps/api/window` no frontend (ex.: `allow-outer-position` para PiP). Janelas novas criadas pelo frontend precisam de rótulo coberto em `windows` (hoje `main`, `overlay`, `pip-*`).
+5. **Protocolo (`crates/arca-proto`) usa `postcard`, que codifica o índice da variante:** variante nova de enum vai sempre no **fim**, e qualquer mudança no fio exige **incrementar `PROTOCOL_VERSION`**.
+6. **Quem espera keyframe precisa pedir um.** Todo caminho que põe um espectador em `resync` deve resultar em `keyframe_needed` (o cooldown protege contra tempestade).
+7. **Não leia/grave código-fonte com `Get-Content`/`Set-Content` do PowerShell 5.1:** eles corrompem UTF-8 (acentos). Use as ferramentas de edição ou `bash`/`node`.
+8. **Não remova o watchdog do encoder** (`Layer::stalled` / recriação em `run_pipeline`). Encoder de hardware travado em silêncio era a causa do "0 fps com a tela mexendo". Erro do encoder na thread `arca-video` não pode derrubar a transmissão: recria a camada.
+9. **Versão em três lugares, sempre iguais:** `Cargo.toml` (workspace), `apps/desktop/package.json` e `apps/desktop/src-tauri/tauri.conf.json`. O updater compara a do `tauri.conf.json` com a tag do release.
+
+---
+
+## 4. Comandos de Verificação
+```powershell
+cargo build --workspace          # compila tudo
+cargo test --workspace           # testes Rust
+cd apps/desktop; npx tsc --noEmit # checa o TypeScript
+cd apps/desktop; npx tauri build  # instalador NSIS em target/release/bundle/nsis/ (precisa da chave de assinatura; ver RELEASE.local.md)
+```
+- UI sem backend (dados fictícios de `src/mock.ts`): `npm --prefix apps/desktop run dev` → http://localhost:1420.
+- Vários perfis na mesma máquina: variável `ARCA_PROFILE` (cada perfil tem identidade e `store.json` próprios).

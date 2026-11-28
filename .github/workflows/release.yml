@@ -1,0 +1,72 @@
+# Build e publicação do instalador Windows do ArcaCast.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - run: npm ci
+        working-directory: apps/desktop
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: "ArcaCast ${{ github.ref_name }}"
+          releaseBody: |
+            **Windows 10 (2004+) / 11:** baixe `ArcaCast_*_x64-setup.exe` e instale. Quem já tem o ArcaCast recebe esta versão sozinho.
+
+            Compartilhamento de tela, janela ou webcam em salas P2P com áudio separado por aplicativo. Sem servidor, sem conta, sem custo.
+
+            Os pacotes são assinados (Ed25519) e os hashes SHA-256 estão em `SHA256SUMS.txt`.
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Baixar os arquivos do release
+        run: |
+          mkdir assets
+          gh release download "$TAG" --dir assets --repo "$GITHUB_REPOSITORY"
+          ls -la assets
+
+      - name: Adicionar SHA-256 ao latest.json
+        run: node scripts/add-sha256.mjs assets
+
+      - name: Enviar hashes e publicar o release
+        run: |
+          gh release upload "$TAG" assets/latest.json assets/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+          gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"

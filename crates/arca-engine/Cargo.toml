@@ -1,0 +1,20 @@
+[package]
+name = "arca-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+bytes = "1"
+iroh = "1"
+arca-proto.workspace = true
+arca-capture.workspace = true
+arca-codec.workspace = true
+arca-net.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_Graphics_Direct3D11"]

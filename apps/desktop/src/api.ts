@@ -1,0 +1,199 @@
+import { invoke as tauriInvoke, Channel as TauriChannel } from '@tauri-apps/api/core';
+import { isTauri, MockChannel, mockInvoke } from './mock';
+
+const invoke = <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> =>
+  (isTauri ? tauriInvoke<T>(cmd, args) : (mockInvoke(cmd, args) as Promise<T>));
+
+export const Channel = (isTauri ? TauriChannel : MockChannel) as unknown as typeof TauriChannel;
+export type Channel<T> = TauriChannel<T>;
+
+export interface Profile { nick: string; color: string }
+export interface AppInfo { id: string; code: string; profile: Profile; version: string }
+export interface Target {
+  id: string; kind: 'monitor' | 'window' | 'camera'; title: string; appName: string; icon: string | null;
+  width: number; height: number; appRootPid: number; minimized: boolean;
+}
+export interface AudioApp { pid: number; name: string; exe: string; icon: string | null; active: boolean; peak: number }
+export interface Contact {
+  id: string; code: string; nick: string; color: string;
+  online: boolean; live: string | null; roomCode: string | null; viewers: number; streams: number; direct: boolean;
+  /** Pedido de amizade enviado e ainda sem resposta. */
+  pending?: boolean;
+  /** O amigo está online e recebeu o pedido, mas ainda não aceitou. */
+  awaiting?: boolean;
+}
+export interface FriendRequest { id: string; code: string; nick: string; color: string }
+export interface RoomMember {
+  id: string; name: string; color: string; via: string | null; economy: boolean; direct: boolean; rttMs: number;
+  kbps?: number; dropped?: number; relayBlocked?: boolean;
+}
+export interface RoomParticipant {
+  id: string; code: string; name: string; color: string; isOwner: boolean; direct: boolean; rttMs: number;
+}
+export interface RoomStream {
+  streamerId: string; streamerCode: string; streamerName: string; streamerColor: string;
+  title: string; codec: 'H264' | 'Hevc' | 'Av1'; width: number; height: number; fps: number;
+  hasAudio: boolean; viewers: number;
+}
+export interface JoinRequest { id: string; name: string; color: string }
+export type Policy = 'contacts' | 'ask' | 'open';
+
+export interface RoomStatus {
+  roomId: string;
+  roomCode: string;
+  ownerName: string;
+  isOwner: boolean;
+  policy: Policy;
+  maxStreams: number;
+  commonCodecs: ('h264' | 'hevc' | 'av1')[];
+  members: RoomParticipant[];
+  streams: RoomStream[];
+  pending: JoinRequest[];
+}
+
+export interface HostStatus {
+  title: string; width: number; height: number; encoder: string; fps: number; sourceFps: number;
+  kbps: number; targetKbps: number; effectiveKbps: number; abrActive: boolean;
+  encodeMs: number; keyframes: number; economyActive: boolean; economyKbps: number;
+  error: string | null; sourcePaused: boolean;
+  audio: { name: string; peak: number }[];
+  members: RoomMember[]; directCount: number; uploadKbps: number;
+  pending: JoinRequest[]; policy: Policy; maxDirect: number;
+}
+export interface ViewerStatus {
+  connected: boolean; direct: boolean; relayBlocked: boolean; rttMs: number; fps: number; kbps: number;
+  videoLatencyMs: number; audioBufferMs: number; audioLost: number; audioRecovered: number; ended: string | null;
+  viaRelay: boolean; relayingTo: number; economy: boolean;
+  /** O host rebaixou este espectador para 480p automaticamente (ABR). */
+  autoEconomy?: boolean;
+}
+export interface StreamInfo {
+  type: 'info'; title: string;
+  video: { codec: 'H264' | 'Hevc' | 'Av1'; width: number; height: number; fps: number; bitrateKbps: number; encoder: string } | null;
+  audio: { sources: string[]; bitrateKbps: number } | null;
+}
+export type StreamEvent =
+  | StreamInfo
+  | { type: 'ended'; reason: string }
+  | { type: 'pending' }
+  | { type: 'roster'; members: RoomMember[] };
+
+export interface HostReq {
+  targetId: string;
+  audio: { pid: number; name: string; gain: number }[];
+  excludePid: number | null;
+  codec: 'h264' | 'hevc' | 'av1';
+  height: number; fps: number; bitrateKbps: number; showCursor: boolean;
+  maxDirect: number; policy: Policy;
+  contentMode?: ContentMode;
+}
+export interface UpdateInfo { version: string; currentVersion: string; notes: string | null; date: string | null }
+export type UpdateEvent =
+  | { kind: 'progress'; downloaded: number; total: number }
+  | { kind: 'verifying' }
+  | { kind: 'installing' }
+  | { kind: 'error'; message: string };
+export type Quality = 'original' | 'economy';
+export type CloseAction = 'ask' | 'tray' | 'quit';
+export type ContentMode = 'reading' | 'games' | 'movies';
+export type ResId = '720p' | '1080p' | 'native';
+
+export const api = {
+  appInfo: () => invoke<AppInfo>('app_info'),
+  setProfile: (nick: string, color: string) => invoke<void>('set_profile', { nick, color }),
+  setDecoders: (codecs: string[]) => invoke<void>('set_decoders', { codecs }),
+  listTargets: () => invoke<Target[]>('list_targets'),
+  targetThumbnail: (id: string) => invoke<string | null>('target_thumbnail', { id }),
+  listAudioApps: () => invoke<AudioApp[]>('list_audio_apps'),
+  createRoom: (policy?: Policy) => invoke<RoomStatus>('create_room', { policy: policy ?? null }),
+  joinRoom: (code: string) => invoke<RoomStatus>('join_room', { code }),
+  leaveRoom: () => invoke<void>('leave_room'),
+  roomStatus: () => invoke<RoomStatus | null>('room_status'),
+  setRoomPolicy: (policy: Policy) => invoke<void>('set_room_policy', { policy }),
+  startHost: (req: HostReq) => invoke<void>('start_host', { req }),
+  updateHost: (req: HostReq) => invoke<void>('update_host', { req }),
+  stopHost: () => invoke<void>('stop_host'),
+  subscribeHostPreview: (video: Channel<ArrayBuffer>, events: Channel<StreamEvent>, token?: number) =>
+    invoke<void>('subscribe_host_preview', { video, events, token: token ?? null }),
+  stopHostPreview: (token?: number) => invoke<void>('stop_host_preview', { token: token ?? null }),
+  requestPreviewKeyframe: () => invoke<void>('request_preview_keyframe'),
+  hostStatus: () => invoke<HostStatus | null>('host_status'),
+  setHostBitrate: (kbps: number) => invoke<void>('set_host_bitrate', { kbps }),
+  setSourceGain: (name: string, gain: number) => invoke<void>('set_source_gain', { name, gain }),
+  respondJoin: (id: string, accept: boolean) => invoke<void>('respond_join', { id, accept }),
+  kick: (id: string) => invoke<void>('kick', { id }),
+  watch: (code: string, quality: Quality, video: Channel<ArrayBuffer>, events: Channel<StreamEvent>) =>
+    invoke<void>('watch', { code, quality, video, events }),
+  setWatchQuality: (code: string, quality: Quality) => invoke<boolean>('set_watch_quality', { code, quality }),
+  stopWatch: (code?: string) => invoke<void>('stop_watch', { code: code ?? null }),
+  viewerStatus: (code?: string) => invoke<ViewerStatus | null>('viewer_status', { code: code ?? null }),
+  setVolume: (volume: number, code?: string) => invoke<void>('set_volume', { volume, code: code ?? null }),
+  requestKeyframe: (code?: string) => invoke<void>('request_keyframe', { code: code ?? null }),
+  listContacts: () => invoke<Contact[]>('list_contacts'),
+  addContact: (code: string, nick?: string) => invoke<void>('add_contact', { code, nick: nick ?? null }),
+  removeContact: (id: string) => invoke<void>('remove_contact', { id }),
+  listFriendRequests: () => invoke<FriendRequest[]>('list_friend_requests'),
+  respondFriendRequest: (id: string, accept: boolean) => invoke<void>('respond_friend_request', { id, accept }),
+  showMain: () => invoke<void>('show_main'),
+  getCloseAction: () => invoke<CloseAction>('get_close_action'),
+  setCloseAction: (action: CloseAction) => invoke<void>('set_close_action', { action }),
+  hideToTray: () => invoke<void>('hide_to_tray'),
+  checkUpdate: () => invoke<UpdateInfo | null>('check_update'),
+  installUpdate: (cb: (e: UpdateEvent) => void) => {
+    const ch = new Channel<UpdateEvent>();
+    ch.onmessage = cb;
+    return invoke<void>('install_update', { onEvent: ch });
+  },
+  getAutoUpdate: () => invoke<boolean>('get_auto_update'),
+  setAutoUpdate: (enabled: boolean) => invoke<void>('set_auto_update', { enabled }),
+  quit: () => invoke<void>('quit_app'),
+};
+
+/** Perfis simplificados de transmissão pensados para uso imediato sem termos técnicos. */
+export const CONTENT_MODES: {
+  id: ContentMode;
+  label: string;
+  hint: string;
+  fps: number;
+  kbpsByRes: Record<ResId, number>;
+}[] = [
+  {
+    id: 'reading',
+    label: 'Navegação / Leitura',
+    hint: 'Textos nítidos · gasta pouca internet',
+    fps: 30,
+    kbpsByRes: { '720p': 2000, '1080p': 3200, native: 5000 },
+  },
+  {
+    id: 'games',
+    label: 'Games',
+    hint: '60 fps fluido · menor atraso',
+    fps: 60,
+    kbpsByRes: { '720p': 4500, '1080p': 7000, native: 10000 },
+  },
+  {
+    id: 'movies',
+    label: 'Filmes',
+    hint: 'Cores e movimento suaves',
+    fps: 60,
+    kbpsByRes: { '720p': 5500, '1080p': 8500, native: 12500 },
+  },
+];
+
+export const RESOLUTIONS: { id: ResId; label: string; height: number }[] = [
+  { id: '720p', label: '720p · Leve', height: 720 },
+  { id: '1080p', label: '1080p · Full HD', height: 1080 },
+  { id: 'native', label: 'Nativa', height: 2160 },
+];
+
+export function resIdForHeight(h: number): ResId {
+  if (h <= 720) return '720p';
+  if (h <= 1080) return '1080p';
+  return 'native';
+}
+
+export function calcStreamParams(mode: ContentMode, res: ResId) {
+  const m = CONTENT_MODES.find((x) => x.id === mode) ?? CONTENT_MODES[1];
+  const r = RESOLUTIONS.find((x) => x.id === res) ?? RESOLUTIONS[1];
+  return { height: r.height, fps: m.fps, kbps: m.kbpsByRes[res], resLabel: r.id === 'native' ? 'Nativa' : r.id };
+}

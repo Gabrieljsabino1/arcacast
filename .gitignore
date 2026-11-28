@@ -1,0 +1,16 @@
+/target
+node_modules/
+dist/
+*.wav
+*.h264
+*.ivf
+*.opus
+/out
+apps/desktop/src-tauri/gen/
+apps/desktop/dev-assets/
+
+# Ferramentas locais do editor/agente e chaves de assinatura (nunca no repositório)
+.claude/
+*.key
+*.key.password
+*.local.md

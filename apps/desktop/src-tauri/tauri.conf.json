@@ -1,0 +1,74 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ArcaCast",
+  "version": "1.0.0",
+  "identifier": "app.arcacast.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "ArcaCast",
+        "width": 1180,
+        "height": 740,
+        "minWidth": 760,
+        "minHeight": 480,
+        "decorations": false,
+        "transparent": false,
+        "backgroundColor": "#0E0F11",
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://tauri.localhost https://tauri.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "createUpdaterArtifacts": true,
+    "publisher": "ArcaCast",
+    "shortDescription": "ArcaCast: tela e áudio em grupo, P2P",
+    "longDescription": "Compartilhamento de tela, janela ou webcam em salas P2P com áudio separado por aplicativo, sem servidor, sem conta e sem custo.",
+    "copyright": "© 2026 ArcaCast",
+    "category": "SocialNetworking",
+    "homepage": "https://github.com/consolelogkyo/arcacast",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "PortugueseBR"
+        ],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "installer/header.bmp",
+        "sidebarImage": "installer/sidebar.bmp"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFBQTM2OTYyRTA3MTNCQkIKUldTN08zSGdZbW1qR2hQOGFTUng3SThxZ3haSzBTWXB4SGxsanlFYUhMWWE5OHFrTElYc285akcK",
+      "endpoints": [
+        "https://github.com/consolelogkyo/arcacast/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

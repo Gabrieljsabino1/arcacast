@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>ArcaCast WebCodecs Test</title>
+<style>
+  body { background:#0E0F11; color:#d8dade; font:14px system-ui, sans-serif; margin:16px; }
+  canvas { background:#000; max-width:100%; border:1px solid #2a2d33; display:block; margin-top:8px; }
+  pre { font:12px ui-monospace, Consolas, monospace; color:#00E599; white-space:pre-wrap; }
+  button { background:#16181C; color:#d8dade; border:1px solid #2a2d33; padding:6px 10px; margin-right:6px; cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="buttons"></div>
+<pre id="log">escolha um arquivo</pre>
+<canvas id="c"></canvas>
+<script>
+const FILES = ['pattern.h264.arcv', 'pattern.hevc.arcv', 'pattern.av1.arcv'];
+const CODECS = ['avc1.64002A', 'hvc1.1.6.L123.B0', 'av01.0.08M.08'];
+const NAMES = ['H.264', 'HEVC', 'AV1'];
+const logEl = document.getElementById('log');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const log = (s) => { logEl.textContent += '\n' + s; };
+window.results = {};
+
+for (const f of FILES) {
+  const b = document.createElement('button');
+  b.textContent = f;
+  b.onclick = () => run(f);
+  document.getElementById('buttons').appendChild(b);
+}
+
+function parse(buf) {
+  const dv = new DataView(buf);
+  const magic = new TextDecoder().decode(new Uint8Array(buf, 0, 4));
+  if (magic !== 'ARCV') throw new Error('arquivo inválido');
+  const codec = dv.getUint8(4), width = dv.getUint16(5, true), height = dv.getUint16(7, true), fps = dv.getUint8(9);
+  const frames = [];
+  let o = 10;
+  while (o + 13 <= buf.byteLength) {
+    const len = dv.getUint32(o, true);
+    const key = dv.getUint8(o + 4) === 1;
+    const pts = Number(dv.getBigInt64(o + 5, true));
+    frames.push({ key, pts, data: new Uint8Array(buf, o + 13, len) });
+    o += 13 + len;
+  }
+  return { codec, width, height, fps, frames };
+}
+
+async function run(file) {
+  logEl.textContent = `carregando ${file}`;
+  const buf = await (await fetch('/out/' + file)).arrayBuffer();
+  const s = parse(buf);
+  const codec = CODECS[s.codec];
+  log(`${NAMES[s.codec]} ${s.width}x${s.height}@${s.fps}  frames=${s.frames.length}  codec=${codec}`);
+  const cfg = { codec, codedWidth: s.width, codedHeight: s.height, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true };
+  const hw = await VideoDecoder.isConfigSupported({ ...cfg, hardwareAcceleration: 'prefer-hardware' }).catch(() => ({ supported: false }));
+  const sw = await VideoDecoder.isConfigSupported({ ...cfg, hardwareAcceleration: 'prefer-software' }).catch(() => ({ supported: false }));
+  log(`suporte: hardware=${hw.supported} software=${sw.supported}`);
+  if (!hw.supported && !sw.supported) { window.results[file] = { ok: false, reason: 'unsupported' }; return; }
+
+  canvas.width = s.width; canvas.height = s.height;
+  let decoded = 0, errors = 0;
+  const lat = [];
+  const submitted = new Map();
+  const dec = new VideoDecoder({
+    output: (frame) => {
+      const t = submitted.get(frame.timestamp);
+      if (t !== undefined) lat.push(performance.now() - t);
+      ctx.drawImage(frame, 0, 0);
+      frame.close();
+      decoded++;
+    },
+    error: (e) => { errors++; log('ERRO: ' + e.message); },
+  });
+  dec.configure(hw.supported ? cfg : { ...cfg, hardwareAcceleration: 'prefer-software' });
+  const interval = 1000 / s.fps;
+  for (const f of s.frames) {
+    const ts = Math.round(f.pts / 10); // 100ns -> µs
+    submitted.set(ts, performance.now());
+    dec.decode(new EncodedVideoChunk({ type: f.key ? 'key' : 'delta', timestamp: ts, data: f.data }));
+    await new Promise(r => setTimeout(r, interval));
+  }
+  await dec.flush().catch(e => log('flush: ' + e.message));
+  lat.sort((a, b) => a - b);
+  const p = (q) => lat.length ? lat[Math.floor((lat.length - 1) * q)].toFixed(2) : 'n/a';
+  log(`decodificados=${decoded}/${s.frames.length} erros=${errors} latência decode p50=${p(0.5)} ms p95=${p(0.95)} ms`);
+  window.results[file] = { ok: errors === 0 && decoded === s.frames.length, decoded, total: s.frames.length, p50: p(0.5), p95: p(0.95), hw: hw.supported };
+}
+</script>
+</body>
+</html>

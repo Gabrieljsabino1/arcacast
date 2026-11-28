@@ -1,0 +1,835 @@
+//! Sessão de transmissão: captura de tela + áudio por processo -> encoders -> MediaHost.
+//!
+//! - Prévia instantânea (<20 ms) em 60 FPS: guarda em cache o último keyframe IDR codificado e a
+//!   última textura NV12, entregando o quadro imediatamente ao abrir a prévia ou quando um espectador
+//!   entra mesmo se a janela compartilhada estiver 100% estática!
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use arca_capture::audio::{AudioMixer, LoopbackMode, ProcessLoopback, SourceBuffer};
+use arca_capture::video::{output_size, CaptureTarget, Nv12Converter, VideoSource, D3D};
+use arca_codec::audio::AudioEncoder;
+use arca_codec::{EncoderConfig, FramePacer, HwEncoder, VideoCodec};
+use arca_net::media::{now_us, MediaHost, VideoPacket, ViewerStats};
+use arca_proto::{AudioHeader, AudioInfo, Control, VideoHeader, VideoInfo, LAYER_ECONOMY, LAYER_ORIGINAL};
+use iroh::EndpointId;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+use crate::to_proto;
+
+const ECONOMY_HEIGHT: u32 = 480;
+const ECONOMY_KBPS: u32 = 1200;
+
+pub trait HostPreviewSink: Send + Sync + 'static {
+    fn info(&self, info: &VideoInfo);
+    fn frame(&self, header: &VideoHeader, data: &[u8]);
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioSelection {
+    pub pid: u32,
+    pub name: String,
+    pub mode: LoopbackMode,
+    pub gain: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoSettings {
+    pub target: CaptureTarget,
+    pub codec: VideoCodec,
+    pub max_height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub show_cursor: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    pub title: String,
+    pub video: VideoSettings,
+    pub audio: Vec<AudioSelection>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HostStats {
+    pub width: u32,
+    pub height: u32,
+    pub encoder: String,
+    pub fps: f32,
+    pub kbps: u32,
+    pub target_kbps: u32,
+    pub effective_kbps: u32,
+    pub abr_active: bool,
+    pub encode_ms: f32,
+    pub keyframes: u64,
+    pub source_fps: f32,
+    pub economy_active: bool,
+    pub economy_kbps: u32,
+    pub audio_peaks: Vec<(String, f32)>,
+    pub error: Option<String>,
+    pub source_paused: bool,
+}
+
+enum VideoCmd {
+    Reconfigure(VideoSettings),
+}
+
+#[derive(Default)]
+struct InfoParts {
+    title: String,
+    video: [Option<VideoInfo>; 2],
+    audio: Option<AudioInfo>,
+}
+
+struct Shared {
+    host: MediaHost,
+    stop: AtomicBool,
+    stats: Mutex<HostStats>,
+    bitrate_kbps: AtomicU32,
+    last_video: Mutex<VideoSettings>,
+    info: Mutex<InfoParts>,
+    preview_enabled: AtomicBool,
+    preview_sink: Mutex<Option<Arc<dyn HostPreviewSink>>>,
+    /// Último keyframe IDR codificado da camada principal (permite prévia instantânea <20 ms!).
+    last_idr: Mutex<Option<(VideoHeader, Vec<u8>)>>,
+}
+
+impl Shared {
+    fn publish_info(&self) {
+        let p = self.info.lock().unwrap();
+        for layer in [LAYER_ORIGINAL, LAYER_ECONOMY] {
+            if let Some(v) = &p.video[layer as usize] {
+                self.host.set_info(
+                    layer,
+                    Control::StreamInfo { video: Some(v.clone()), audio: p.audio.clone(), title: p.title.clone() },
+                );
+            }
+        }
+    }
+}
+
+struct AudioRig {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    sources: Vec<Arc<SourceBuffer>>,
+    _captures: Vec<ProcessLoopback>,
+}
+
+impl AudioRig {
+    fn start(sel: &[AudioSelection], host: MediaHost) -> Result<Self> {
+        let mut sources = Vec::new();
+        let mut captures = Vec::new();
+        for s in sel {
+            let buf = SourceBuffer::new(s.name.clone());
+            buf.set_gain(s.gain);
+            captures.push(ProcessLoopback::start(s.pid, s.mode, buf.clone()).with_context(|| format!("áudio de {}", s.name))?);
+            sources.push(buf);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = if sources.is_empty() {
+            None
+        } else {
+            let (stop2, srcs) = (stop.clone(), sources.clone());
+            Some(std::thread::Builder::new().name("arca-audio-enc".into()).spawn(move || {
+                if let Err(e) = audio_loop(srcs, &host, &stop2) {
+                    tracing::error!("áudio encerrado: {e:#}");
+                }
+            })?)
+        };
+        Ok(Self { stop, thread, sources, _captures: captures })
+    }
+}
+
+impl Drop for AudioRig {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub struct HostSession {
+    shared: Arc<Shared>,
+    video_thread: Option<JoinHandle<()>>,
+    video_tx: Sender<VideoCmd>,
+    audio: Mutex<AudioRig>,
+    pub host: MediaHost,
+}
+
+fn audio_info(sel: &[AudioSelection]) -> Option<AudioInfo> {
+    (!sel.is_empty()).then(|| AudioInfo {
+        sample_rate: 48_000,
+        channels: 2,
+        bitrate_kbps: 128,
+        sources: sel.iter().map(|a| a.name.clone()).collect(),
+    })
+}
+
+impl HostSession {
+    pub fn start(cfg: HostConfig, host: MediaHost) -> Result<Self> {
+        let shared = Arc::new(Shared {
+            host: host.clone(),
+            stop: AtomicBool::new(false),
+            stats: Mutex::new(HostStats::default()),
+            bitrate_kbps: AtomicU32::new(cfg.video.bitrate_kbps),
+            last_video: Mutex::new(cfg.video.clone()),
+            info: Mutex::new(InfoParts { title: cfg.title.clone(), video: [None, None], audio: audio_info(&cfg.audio) }),
+            // Inicia ativo para que o quadro #0 já seja codificado antes mesmo da UI montar o canvas!
+            preview_enabled: AtomicBool::new(true),
+            preview_sink: Mutex::new(None),
+            last_idr: Mutex::new(None),
+        });
+        let audio = AudioRig::start(&cfg.audio, host.clone())?;
+
+        let (video_tx, video_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let sh = shared.clone();
+        let settings = cfg.video.clone();
+        let video_thread = std::thread::Builder::new().name("arca-video".into()).spawn(move || {
+            video_thread(sh, settings, video_rx, ready_tx);
+        })?;
+        ready_rx.recv_timeout(Duration::from_secs(10)).context("timeout iniciando vídeo")??;
+        Ok(Self { shared, video_thread: Some(video_thread), video_tx, audio: Mutex::new(audio), host })
+    }
+
+    pub fn stats(&self) -> HostStats {
+        let mut s = self.shared.stats.lock().unwrap().clone();
+        s.audio_peaks = self.audio.lock().unwrap().sources.iter().map(|b| (b.label.clone(), b.peak())).collect();
+        s
+    }
+
+    pub fn current_video_info(&self) -> Option<VideoInfo> {
+        self.shared.info.lock().unwrap().video[0].clone()
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.shared.info.lock().unwrap().audio.is_some()
+    }
+
+    /// Conecta ou desconecta a prévia local em 60 FPS (entregando o último keyframe na hora!).
+    pub fn set_preview(&self, sink: Option<Arc<dyn HostPreviewSink>>) {
+        if let Some(s) = &sink {
+            if let Some(v) = &self.shared.info.lock().unwrap().video[0] {
+                s.info(v);
+            }
+            if let Some((hdr, data)) = &*self.shared.last_idr.lock().unwrap() {
+                s.frame(hdr, data);
+            }
+            *self.shared.preview_sink.lock().unwrap() = Some(s.clone());
+            self.shared.preview_enabled.store(true, Ordering::Release);
+            self.host.request_keyframe_immediate(LAYER_ORIGINAL);
+        } else {
+            self.shared.preview_enabled.store(false, Ordering::Release);
+            *self.shared.preview_sink.lock().unwrap() = None;
+        }
+    }
+
+    pub fn request_preview_keyframe(&self) {
+        if let (Some(s), Some((hdr, data))) = (
+            self.shared.preview_sink.lock().unwrap().clone(),
+            self.shared.last_idr.lock().unwrap().clone(),
+        ) {
+            s.frame(&hdr, &data);
+        }
+        self.host.request_keyframe_immediate(LAYER_ORIGINAL);
+    }
+
+    pub fn set_bitrate(&self, kbps: u32) {
+        self.shared.bitrate_kbps.store(kbps, Ordering::Relaxed);
+        self.shared.last_video.lock().unwrap().bitrate_kbps = kbps;
+    }
+
+    pub fn set_gain(&self, source: &str, gain: f32) {
+        if let Some(s) = self.audio.lock().unwrap().sources.iter().find(|s| s.label == source) {
+            s.set_gain(gain);
+        }
+    }
+
+    pub fn reconfigure_video(&self, v: VideoSettings, title: String) {
+        self.shared.bitrate_kbps.store(v.bitrate_kbps, Ordering::Relaxed);
+        *self.shared.last_video.lock().unwrap() = v.clone();
+        self.shared.info.lock().unwrap().title = title;
+        let _ = self.video_tx.send(VideoCmd::Reconfigure(v));
+    }
+
+    pub fn fallback_to_h264(&self) -> bool {
+        let mut v = self.shared.last_video.lock().unwrap().clone();
+        if v.codec == VideoCodec::H264 {
+            return false;
+        }
+        v.codec = VideoCodec::H264;
+        *self.shared.last_video.lock().unwrap() = v.clone();
+        let _ = self.video_tx.send(VideoCmd::Reconfigure(v));
+        true
+    }
+
+    pub fn set_audio(&self, sel: Vec<AudioSelection>) -> Result<()> {
+        let mut rig = self.audio.lock().unwrap();
+        *rig = AudioRig::start(&[], self.host.clone())?;
+        *rig = AudioRig::start(&sel, self.host.clone())?;
+        self.shared.info.lock().unwrap().audio = audio_info(&sel);
+        self.shared.publish_info();
+        Ok(())
+    }
+}
+
+impl Drop for HostSession {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.video_thread.take() {
+            let _ = t.join();
+        }
+        self.host.end("transmissão encerrada");
+    }
+}
+
+fn video_thread(shared: Arc<Shared>, mut settings: VideoSettings, rx: Receiver<VideoCmd>, ready: mpsc::SyncSender<Result<()>>) {
+    let mut ready = Some(ready);
+    while !shared.stop.load(Ordering::Relaxed) {
+        match run_pipeline(&shared, &settings, &rx, &mut ready) {
+            Ok(Some(next)) => settings = next,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::error!("vídeo: {e:#}");
+                if let Some(r) = ready.take() {
+                    let _ = r.send(Err(e));
+                    return;
+                }
+                shared.stats.lock().unwrap().error = Some(format!("{e:#}"));
+                loop {
+                    if shared.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(VideoCmd::Reconfigure(next)) => {
+                            settings = next;
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Layer {
+    id: u8,
+    conv: Nv12Converter,
+    enc: HwEncoder,
+    pacer: FramePacer,
+    pending: Option<(ID3D11Texture2D, i64)>,
+    last_nv12: Option<ID3D11Texture2D>,
+    last_submit: Instant,
+    /// Desde quando há um quadro esperando o encoder aceitar (detecção de travamento).
+    pending_since: Option<Instant>,
+    /// Último quadro entregue ao encoder que ainda não voltou codificado.
+    awaiting_output: Option<Instant>,
+    seq: u64,
+    kbps: u32,
+    software: bool,
+}
+
+/// Tempo sem o encoder aceitar ou devolver um quadro até considerá-lo travado.
+const ENCODER_STALL: Duration = Duration::from_millis(2500);
+
+impl Layer {
+    #[allow(clippy::too_many_arguments)]
+    fn new(d3d: &D3D, id: u8, codec: VideoCodec, w: u32, h: u32, fps: u32, kbps: u32, software: bool) -> Result<Self> {
+        let conv = Nv12Converter::new(d3d, w, h)?;
+        let cfg = EncoderConfig { codec, width: w, height: h, fps, bitrate_bps: kbps * 1000 };
+        let enc = if software {
+            HwEncoder::new_software(&d3d.device, d3d.adapter_luid, cfg)?
+        } else {
+            HwEncoder::new(&d3d.device, d3d.adapter_luid, cfg)?
+        };
+        Ok(Self {
+            id,
+            conv,
+            enc,
+            pacer: FramePacer::new(fps),
+            pending: None,
+            last_nv12: None,
+            last_submit: Instant::now(),
+            pending_since: None,
+            awaiting_output: None,
+            seq: 0,
+            kbps,
+            software,
+        })
+    }
+
+    fn info(&self) -> VideoInfo {
+        VideoInfo {
+            codec: to_proto(self.enc.info.codec),
+            width: self.enc.config.width,
+            height: self.enc.config.height,
+            fps: self.enc.config.fps,
+            bitrate_kbps: self.kbps,
+            encoder: self.enc.info.name.clone(),
+        }
+    }
+
+    fn offer(&mut self, tex: &ID3D11Texture2D, w: u32, h: u32, now: Instant, pts: i64, force: bool) -> Result<()> {
+        if force || self.pacer.accept(now) {
+            let nv12 = self.conv.convert(tex, w, h)?;
+            self.last_nv12 = Some(nv12.clone());
+            if self.pending.is_none() {
+                self.pending_since = Some(now);
+            }
+            self.pending = Some((nv12, pts));
+        }
+        Ok(())
+    }
+
+    fn pump(&mut self, shared: &Shared, preview: Option<&Arc<dyn HostPreviewSink>>) -> Result<(u32, u64, f64, u64)> {
+        let host = &shared.host;
+        // Se alguém pediu um keyframe enquanto a janela transmitida está 100% parada (sem frames novos do WGC),
+        // recodifica a última textura NV12 imediatamente para que a tela apareça na hora!
+        if self.pending.is_none() && host.has_keyframe_needed(self.id) && self.last_submit.elapsed() >= Duration::from_millis(35) {
+            if let Some(nv12) = self.last_nv12.clone() {
+                self.pending = Some((nv12, now_us()));
+                self.pending_since.get_or_insert_with(Instant::now);
+            }
+        }
+
+        if self.pending.is_some() && self.enc.can_accept() {
+            let (tex, pts) = self.pending.take().unwrap();
+            if host.take_keyframe_request(self.id) {
+                self.enc.request_keyframe();
+            }
+            self.enc.encode(&tex, pts * 10)?;
+            self.last_submit = Instant::now();
+            self.pending_since = None;
+            self.awaiting_output.get_or_insert(self.last_submit);
+        }
+        let (mut n, mut bytes, mut ms, mut keys) = (0, 0, 0.0, 0);
+        while let Some(out) = self.enc.try_recv() {
+            let f = out?;
+            self.awaiting_output = None;
+            let header = VideoHeader { seq: self.seq, pts_us: f.pts_100ns / 10, keyframe: f.keyframe, layer: self.id };
+            self.seq += 1;
+            n += 1;
+            bytes += f.data.len() as u64;
+            ms += f.encode_latency.as_secs_f64() * 1000.0;
+            keys += f.keyframe as u64;
+            if self.id == LAYER_ORIGINAL && f.keyframe {
+                *shared.last_idr.lock().unwrap() = Some((header, f.data.clone()));
+            }
+            if let Some(p) = preview {
+                p.frame(&header, &f.data);
+            }
+            host.send_video(&VideoPacket::new(header, &f.data));
+        }
+        Ok((n, bytes, ms, keys))
+    }
+
+    /// O encoder parou de aceitar quadros ou de devolvê-los (fila assíncrona do MFT travada).
+    fn stalled(&self) -> bool {
+        self.pending_since.is_some_and(|t| t.elapsed() > ENCODER_STALL)
+            // Só conta se quadros novos continuaram entrando: encoders com 1 quadro de atraso seguram o
+            // último até chegar o próximo, o que é normal com a tela parada.
+            || self.awaiting_output.is_some_and(|t| t.elapsed() > ENCODER_STALL && self.last_submit > t)
+    }
+
+    /// Esquece o quadro parado na fila (a camada ficou pausada; não conta como travamento).
+    fn reset_queue(&mut self) {
+        self.pending = None;
+        self.pending_since = None;
+        self.awaiting_output = None;
+    }
+}
+
+/// Estado do ABR por espectador.
+#[derive(Default)]
+struct AbrViewer {
+    prev_drops: u64,
+    base_rtt: Option<f64>,
+    /// Segundos seguidos com sinal de congestionamento (para não reagir a um pico isolado).
+    congested_streak: u32,
+    /// Segundos seguidos limpos desde que foi rebaixado para 480p.
+    clean_on_economy: u32,
+    /// Quantas vezes já foi rebaixado nesta sessão (dobra o tempo até tentar a original de novo).
+    demotions: u32,
+}
+
+/// ABR (controle adaptativo) com dois níveis:
+/// 1. **Um espectador fraco no meio de vários bons** → só ele vai para 480p (`MediaHost::auto_set_layer`).
+///    O vídeo é codificado uma vez só; baixar o bitrate de todos por causa de um Wi-Fi ruim piorava a
+///    imagem da sala inteira.
+/// 2. **A maioria (ou o único espectador) congestionada** → o gargalo provavelmente é o upload de quem
+///    transmite: reduz o bitrate da camada original (AIMD: -18 % por segundo, sobe devagar).
+/// Quem foi rebaixado volta para a original depois de ficar limpo por 30 s (60 s, 120 s, 240 s nas
+/// próximas vezes). Se o espectador escolher a qualidade manualmente, o ABR respeita por 90 s.
+struct AbrController {
+    last_target: u32,
+    effective: u32,
+    clean_secs: u32,
+    viewers: HashMap<EndpointId, AbrViewer>,
+}
+
+/// Segundos seguidos de congestionamento antes de rebaixar um espectador individual.
+const DEMOTE_AFTER_SECS: u32 = 2;
+const PROMOTE_BASE_SECS: u32 = 30;
+
+impl AbrController {
+    fn new(initial_kbps: u32) -> Self {
+        Self { last_target: initial_kbps, effective: initial_kbps, clean_secs: 0, viewers: HashMap::new() }
+    }
+
+    fn signals_congestion(st: &mut AbrViewer, v: &ViewerStats) -> bool {
+        let delta_drops = v.dropped_frames.saturating_sub(st.prev_drops);
+        st.prev_drops = v.dropped_frames;
+        let mut congested = delta_drops >= 3 || v.late_frames > 6;
+        if v.rtt_ms > 0.5 {
+            let base = st.base_rtt.get_or_insert(v.rtt_ms);
+            if v.rtt_ms < *base {
+                *base = v.rtt_ms;
+            } else if v.rtt_ms > *base * 2.1 + 45.0 {
+                congested = true;
+            }
+        }
+        congested
+    }
+
+    fn update(&mut self, target_kbps: u32, host: &MediaHost) -> u32 {
+        let stats = host.viewer_stats();
+        self.viewers.retain(|id, _| stats.iter().any(|v| v.id == Some(*id)));
+        if target_kbps != self.last_target {
+            // O host mudou a qualidade na mão: recomeça do alvo novo.
+            self.last_target = target_kbps;
+            self.effective = target_kbps;
+            self.clean_secs = 0;
+        }
+
+        // Espectadores na original com caminho direto (os que o encoder original realmente alimenta).
+        let mut active = 0usize;
+        let mut congested: Vec<(EndpointId, bool)> = Vec::new(); // (id, pode ser rebaixado sozinho)
+        for v in stats.iter().filter(|v| v.direct && !v.relay_blocked) {
+            let Some(id) = v.id else { continue };
+            let st = self.viewers.entry(id).or_default();
+            let is_congested = Self::signals_congestion(st, v);
+            if v.layer == LAYER_ORIGINAL {
+                active += 1;
+                st.clean_on_economy = 0;
+                if is_congested {
+                    st.congested_streak += 1;
+                    let has_children = v.free_relay_slots < v.relay_slots;
+                    congested.push((id, !has_children && !v.manual_hold));
+                } else {
+                    st.congested_streak = 0;
+                }
+            } else if v.auto_layer {
+                // Rebaixado pelo ABR: tenta voltar para a original depois de um tempo limpo.
+                st.congested_streak = 0;
+                st.clean_on_economy = if is_congested { 0 } else { st.clean_on_economy + 1 };
+                let wait = PROMOTE_BASE_SECS << st.demotions.saturating_sub(1).min(3);
+                if st.clean_on_economy >= wait && host.auto_set_layer(id, LAYER_ORIGINAL) {
+                    tracing::info!("ABR: espectador {} voltou para a original", id.fmt_short());
+                    st.clean_on_economy = 0;
+                }
+            }
+        }
+
+        if active == 0 {
+            self.effective = target_kbps;
+            self.clean_secs = 0;
+            return self.effective;
+        }
+
+        // Minoria congestionada numa sala com 2+ espectadores: rebaixa só quem está ruim.
+        let minority = active >= 2 && congested.len() * 2 <= active;
+        let mut reduce_all = !congested.is_empty();
+        if minority {
+            let mut all_handled = true;
+            for (id, demotable) in &congested {
+                let st = self.viewers.get_mut(id).expect("inserido acima");
+                if !demotable {
+                    all_handled = false;
+                } else if st.congested_streak >= DEMOTE_AFTER_SECS && host.auto_set_layer(*id, LAYER_ECONOMY) {
+                    st.demotions += 1;
+                    st.congested_streak = 0;
+                    tracing::info!("ABR: espectador {} rebaixado para 480p (conexão dele)", id.fmt_short());
+                }
+            }
+            // Enquanto espera os 2 s para rebaixar, não mexe no bitrate dos outros.
+            reduce_all = !all_handled;
+        }
+
+        let floor = (target_kbps * 35 / 100).max(1200).min(target_kbps);
+        if reduce_all {
+            self.effective = (self.effective * 82 / 100).max(floor);
+            self.clean_secs = 0;
+        } else if congested.is_empty() && self.effective < target_kbps {
+            self.clean_secs += 1;
+            if self.clean_secs >= 3 {
+                let step = (target_kbps / 12).max(250);
+                self.effective = (self.effective + step).min(target_kbps);
+            }
+        }
+        self.effective
+    }
+}
+
+fn run_pipeline(
+    shared: &Shared,
+    s: &VideoSettings,
+    rx: &Receiver<VideoCmd>,
+    ready: &mut Option<mpsc::SyncSender<Result<()>>>,
+) -> Result<Option<VideoSettings>> {
+    let host = &shared.host;
+    if !s.target.is_alive() {
+        anyhow::bail!("a janela compartilhada foi fechada");
+    }
+    let d3d = D3D::new(Some(s.target.monitor()))?;
+    let mut cap = VideoSource::start(&d3d, &s.target, s.show_cursor)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let first = loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if let Some(f) = cap.next_frame(Duration::from_millis(250))? {
+            break f;
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!("a fonte não está gerando imagem (janela minimizada?)");
+        }
+    };
+    let (w, h) = output_size(first.width, first.height, s.max_height);
+    let (ew, eh) = output_size(first.width, first.height, ECONOMY_HEIGHT);
+
+    let initial_kbps = shared.bitrate_kbps.load(Ordering::Relaxed);
+    *shared.last_idr.lock().unwrap() = None;
+    let mut original = Layer::new(&d3d, LAYER_ORIGINAL, s.codec, w, h, s.fps, initial_kbps, false)?;
+    // Já converte o primeiro quadro capturado na hora para que a prévia saia em milissegundos!
+    let _ = original.offer(&first.texture, first.width, first.height, Instant::now(), now_us(), true);
+    drop(first);
+
+    let mut economy: Option<Layer> = None;
+    let mut economy_idle_since: Option<Instant> = None;
+    let vinfo = original.info();
+    shared.info.lock().unwrap().video[0] = Some(vinfo.clone());
+    shared.publish_info();
+    if let Some(ps) = shared.preview_sink.lock().unwrap().as_ref() {
+        ps.info(&vinfo);
+    }
+    {
+        let mut st = shared.stats.lock().unwrap();
+        st.width = w;
+        st.height = h;
+        st.encoder = original.enc.info.name.clone();
+        st.target_kbps = initial_kbps;
+        st.effective_kbps = initial_kbps;
+        st.error = None;
+    }
+    if let Some(r) = ready.take() {
+        let _ = r.send(Ok(()));
+    }
+
+    let mut abr = AbrController::new(initial_kbps);
+    let mut was_original_active = true;
+    let mut last_frame = Instant::now();
+    let mut window = Instant::now();
+    let (mut w_frames, mut w_bytes, mut w_src, mut w_ms, mut w_eco_bytes) = (0u32, 0u64, 0u32, 0f64, 0u64);
+    let mut keyframes = 0u64;
+    let mut stalls: Vec<Instant> = Vec::new();
+
+    while !shared.stop.load(Ordering::Relaxed) {
+        match rx.try_recv() {
+            Ok(VideoCmd::Reconfigure(next)) => return Ok(Some(next)),
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+
+        let want_economy = host.wants_layer(LAYER_ECONOMY);
+        let preview_on = shared.preview_enabled.load(Ordering::Acquire);
+        // A camada original é codificada SEMPRE enquanto a transmissão existe (v0.5.0). Antes ela pausava
+        // sem espectadores e sem prévia; na prática a prévia congelava, a telemetria mostrava 0 fps e quem
+        // entrava esperava o encoder "acordar". O custo do encoder de hardware com a tela parada é quase
+        // zero (a captura só entrega quadro quando algo muda).
+        let want_original = true;
+
+        if want_original && !was_original_active {
+            original.reset_queue();
+            host.request_keyframe_immediate(LAYER_ORIGINAL);
+        }
+        was_original_active = want_original;
+
+        if want_economy {
+            economy_idle_since = None;
+            if economy.is_none() {
+                let eco_fps = s.fps.min(30);
+                match Layer::new(&d3d, LAYER_ECONOMY, VideoCodec::H264, ew, eh, eco_fps, ECONOMY_KBPS, false) {
+                    Ok(l) => {
+                        shared.info.lock().unwrap().video[1] = Some(l.info());
+                        shared.publish_info();
+                        economy = Some(l);
+                    }
+                    Err(e) => tracing::warn!("camada econômica indisponível: {e:#}"),
+                }
+            }
+        } else if economy.is_some() {
+            let since = *economy_idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(5) {
+                economy = None;
+            }
+        }
+
+        let wait_ms = if want_original || want_economy { 5 } else { 25 };
+        if let Some(frame) = cap.next_frame(Duration::from_millis(wait_ms))? {
+            w_src += 1;
+            last_frame = Instant::now();
+            if want_original || economy.is_some() {
+                let now = Instant::now();
+                let pts = now_us();
+                if want_original {
+                    original.offer(&frame.texture, frame.width, frame.height, now, pts, false)?;
+                }
+                if let Some(e) = economy.as_mut() {
+                    e.offer(&frame.texture, frame.width, frame.height, now, pts, false)?;
+                }
+            }
+        }
+
+        if want_original {
+            let preview_ref = if preview_on { shared.preview_sink.lock().unwrap().clone() } else { None };
+            let failure = match original.pump(shared, preview_ref.as_ref()) {
+                Ok((n, b, ms, k)) => {
+                    (w_frames, w_bytes, w_ms) = (w_frames + n, w_bytes + b, w_ms + ms);
+                    keyframes += k;
+                    original.stalled().then(|| "parou de responder".to_string())
+                }
+                Err(e) => Some(format!("{e:#}")),
+            };
+            if let Some(why) = failure {
+                // Antes, o encoder de hardware podia travar em silêncio: a prévia congelava e a sala via
+                // 0 fps até reiniciar a transmissão. Agora ele é recriado na hora (e, se insistir em
+                // travar, troca para H.264 e depois para o encoder de software).
+                stalls.retain(|t: &Instant| t.elapsed() < Duration::from_secs(90));
+                stalls.push(Instant::now());
+                let software = original.software || stalls.len() >= 3;
+                let codec = if stalls.len() >= 2 { VideoCodec::H264 } else { original.enc.info.codec };
+                tracing::warn!(
+                    "encoder {} {why}; recriando ({} em 90 s, {}{})",
+                    original.enc.info.name,
+                    stalls.len(),
+                    codec.name(),
+                    if software { ", software" } else { "" }
+                );
+                let carry = original.last_nv12.clone();
+                let (fps, kbps) = (original.enc.config.fps, original.kbps);
+                drop(original);
+                original = Layer::new(&d3d, LAYER_ORIGINAL, codec, w, h, fps, kbps, software).or_else(|e| {
+                    tracing::warn!("recriar encoder falhou ({e:#}); usando software");
+                    Layer::new(&d3d, LAYER_ORIGINAL, VideoCodec::H264, w, h, fps, kbps, true)
+                })?;
+                if let Some(t) = carry {
+                    original.pending = Some((t, now_us()));
+                    original.pending_since = Some(Instant::now());
+                }
+                let vinfo = original.info();
+                shared.info.lock().unwrap().video[0] = Some(vinfo.clone());
+                shared.publish_info();
+                if let Some(ps) = shared.preview_sink.lock().unwrap().as_ref() {
+                    ps.info(&vinfo);
+                }
+                shared.stats.lock().unwrap().encoder = original.enc.info.name.clone();
+                host.request_keyframe_immediate(LAYER_ORIGINAL);
+            }
+        }
+        if let Some(e) = economy.as_mut() {
+            let healthy = match e.pump(shared, None) {
+                Ok((_, b, _, _)) => {
+                    w_eco_bytes += b;
+                    !e.stalled()
+                }
+                Err(err) => {
+                    tracing::warn!("camada 480p: {err:#}");
+                    false
+                }
+            };
+            if !healthy {
+                // Recriada no próximo ciclo se alguém ainda quiser a 480p.
+                tracing::warn!("encoder da camada 480p travou; recriando");
+                economy = None;
+            }
+        }
+
+        let el = window.elapsed();
+        if el >= Duration::from_secs(1) {
+            let target_kbps = shared.bitrate_kbps.load(Ordering::Relaxed);
+            let effective_kbps = abr.update(target_kbps, host);
+            if effective_kbps != original.kbps {
+                original.enc.set_bitrate(effective_kbps * 1000);
+                original.kbps = effective_kbps;
+                shared.info.lock().unwrap().video[0] = Some(original.info());
+                shared.publish_info();
+            }
+
+            let mut st = shared.stats.lock().unwrap();
+            st.fps = w_frames as f32 / el.as_secs_f32();
+            st.source_fps = w_src as f32 / el.as_secs_f32();
+            st.kbps = (w_bytes as f64 * 8.0 / el.as_secs_f64() / 1000.0) as u32;
+            st.target_kbps = target_kbps;
+            st.effective_kbps = effective_kbps;
+            st.abr_active = effective_kbps < target_kbps;
+            st.encode_ms = if w_frames > 0 { (w_ms / w_frames as f64) as f32 } else { 0.0 };
+            st.keyframes = keyframes;
+            st.economy_active = economy.is_some();
+            st.economy_kbps = (w_eco_bytes as f64 * 8.0 / el.as_secs_f64() / 1000.0) as u32;
+            st.source_paused = last_frame.elapsed() > Duration::from_secs(2);
+            st.error = if !s.target.is_alive() { Some("a janela compartilhada foi fechada".into()) } else { None };
+            window = Instant::now();
+            (w_frames, w_bytes, w_src, w_ms, w_eco_bytes) = (0, 0, 0, 0.0, 0);
+        }
+    }
+    Ok(None)
+}
+
+fn audio_loop(sources: Vec<Arc<SourceBuffer>>, host: &MediaHost, stop: &AtomicBool) -> Result<()> {
+    let mut enc = AudioEncoder::new(128_000)?;
+    let mixer = AudioMixer::new(sources);
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut err = None;
+    let mut silent_frames = 0u32;
+    mixer.run(|frame| {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        if host.viewer_count() == 0 {
+            return true;
+        }
+        let is_silent = frame.samples.iter().all(|s| s.abs() < 1e-5);
+        if is_silent {
+            silent_frames = silent_frames.saturating_add(1);
+            if silent_frames > 5 {
+                return true;
+            }
+        } else {
+            silent_frames = 0;
+        }
+        match enc.encode(frame.samples) {
+            Ok(pkt) => {
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                host.send_audio(AudioHeader { seq, pts_us: now_us() }, pkt);
+                true
+            }
+            Err(e) => {
+                err = Some(e);
+                false
+            }
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}

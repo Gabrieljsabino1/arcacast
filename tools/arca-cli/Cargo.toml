@@ -1,0 +1,23 @@
+[package]
+name = "arca-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "arca"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap = { version = "4", features = ["derive"] }
+arca-capture.workspace = true
+arca-codec.workspace = true
+arca-net.workspace = true
+tokio.workspace = true
+iroh = "1"
+bytes = "1"
+arca-proto.workspace = true
+arca-engine.workspace = true

@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "tools/arca-cli", "apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+tokio = { version = "1", features = ["full"] }
+windows = "0.62"
+windows-core = "0.62"
+arca-proto = { path = "crates/arca-proto" }
+arca-core = { path = "crates/arca-core" }
+arca-capture = { path = "crates/arca-capture" }
+arca-codec = { path = "crates/arca-codec" }
+arca-net = { path = "crates/arca-net" }
+arca-engine = { path = "crates/arca-engine" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
