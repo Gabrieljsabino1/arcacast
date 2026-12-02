@@ -427,11 +427,35 @@ struct Layer {
 /// Tempo sem o encoder aceitar ou devolver um quadro até considerá-lo travado.
 const ENCODER_STALL: Duration = Duration::from_millis(2500);
 
+/// Segundos seguidos com o encoder sendo o gargalo antes de desligar o modo de baixa latência.
+const ENCODER_BOUND_SECS: u32 = 3;
+
+/// Placas (`D3D::adapter_key`) em que o modo de baixa latência já limitou o fps nesta execução do app:
+/// a próxima transmissão começa sem ele.
+static NO_LOW_LATENCY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// O encoder, e não a fonte, está limitando o fps: entrega bem menos quadros do que chegam e cada um
+/// ocupa quase todo o intervalo entre quadros. É o sinal de 1 quadro em voo por vez com o encoder lento
+/// (visto na AMD com baixa latência: ~27 ms por quadro, ~26 fps com a fonte em 45).
+fn encoder_bound(src_fps: f32, max_fps: u32, enc_fps: f32, encode_ms: f32) -> bool {
+    let expected = src_fps.min(max_fps as f32);
+    expected >= 20.0 && enc_fps < expected * 0.8 && encode_ms * expected > 800.0
+}
+
 impl Layer {
     #[allow(clippy::too_many_arguments)]
-    fn new(d3d: &D3D, id: u8, codec: VideoCodec, w: u32, h: u32, fps: u32, kbps: u32, mode: EncoderMode) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(d3d: &D3D, id: u8, codec: VideoCodec, w: u32, h: u32, fps: u32, kbps: u32, mode: EncoderMode, low_latency: bool) -> Result<Self> {
         let conv = Nv12Converter::new(d3d, w, h)?;
-        let cfg = EncoderConfig { codec, width: w, height: h, fps, bitrate_bps: kbps * 1000, compat: mode == EncoderMode::Compat };
+        let cfg = EncoderConfig {
+            codec,
+            width: w,
+            height: h,
+            fps,
+            bitrate_bps: kbps * 1000,
+            compat: mode == EncoderMode::Compat,
+            low_latency: low_latency && mode == EncoderMode::Auto,
+        };
         let enc = if mode == EncoderMode::Software {
             HwEncoder::new_software(&d3d.device, d3d.adapter_luid, cfg)?
         } else {
@@ -777,16 +801,17 @@ impl AbrController {
 }
 
 /// Cria a camada original no modo pedido; se o encoder recusar, desce os degraus até o software.
-fn build_original(d3d: &D3D, s: &VideoSettings, src: (u32, u32), kbps: u32, mut mode: EncoderMode) -> Result<Layer> {
+fn build_original(d3d: &D3D, s: &VideoSettings, src: (u32, u32), kbps: u32, mut mode: EncoderMode, low_latency: bool) -> Result<Layer> {
     loop {
         let soft = mode == EncoderMode::Software;
         let codec = if mode == EncoderMode::Auto { s.codec } else { VideoCodec::H264 };
         let (w, h) = output_size(src.0, src.1, if soft { s.max_height.min(SOFTWARE_MAX_HEIGHT) } else { s.max_height });
         let fps = if soft { s.fps.min(SOFTWARE_MAX_FPS) } else { s.fps };
         let kbps = if soft { kbps.min(SOFTWARE_MAX_KBPS) } else { kbps };
-        match Layer::new(d3d, LAYER_ORIGINAL, codec, w, h, fps, kbps, mode) {
+        match Layer::new(d3d, LAYER_ORIGINAL, codec, w, h, fps, kbps, mode, low_latency) {
             Ok(l) => {
-                tracing::info!("encoder: {} · {} · {w}x{h}@{fps} · {kbps} kbps · modo {mode}", l.enc.info.name, codec.name());
+                let ll = if l.enc.config.low_latency { " · baixa latência" } else { "" };
+                tracing::info!("encoder: {} · {} · {w}x{h}@{fps} · {kbps} kbps · modo {mode}{ll}", l.enc.info.name, codec.name());
                 return Ok(l);
             }
             Err(e) if !soft => {
@@ -796,6 +821,29 @@ fn build_original(d3d: &D3D, s: &VideoSettings, src: (u32, u32), kbps: u32, mut 
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Recria o encoder da camada original e reaproveita a última imagem (se o tamanho não mudou), para
+/// a prévia e quem assiste não ficarem sem imagem até o próximo quadro da fonte.
+fn rebuild_original(
+    d3d: &D3D,
+    s: &VideoSettings,
+    src: (u32, u32),
+    old: Layer,
+    mode: EncoderMode,
+    low_latency: bool,
+) -> Result<Layer> {
+    let carry = old.last_nv12.clone();
+    let old_dims = (old.enc.config.width, old.enc.config.height);
+    let kbps = old.kbps;
+    drop(old);
+    let mut original = build_original(d3d, s, src, kbps, mode, low_latency)?;
+    // A última imagem só serve se o tamanho não mudou (o modo software reduz para 720p).
+    if let Some(t) = carry.filter(|_| old_dims == (original.enc.config.width, original.enc.config.height)) {
+        original.pending = Some((t, now_us()));
+        original.pending_since = Some(Instant::now());
+    }
+    Ok(original)
 }
 
 /// Atualiza informações, prévia e telemetria depois de trocar o encoder da camada original.
@@ -858,7 +906,8 @@ fn run_pipeline(
         src.1,
         learned.unwrap_or_default()
     );
-    let mut original = build_original(&d3d, s, src, initial_kbps, learned.unwrap_or_default())?;
+    let mut low_latency = !NO_LOW_LATENCY.lock().unwrap().contains(&d3d.adapter_key);
+    let mut original = build_original(&d3d, s, src, initial_kbps, learned.unwrap_or_default(), low_latency)?;
 
     // Autoteste: o encoder precisa devolver o primeiro quadro antes de anunciarmos a transmissão. Sem
     // isso, um encoder que trava logo no início (visto em GPUs antigas) fazia quem assiste ver a
@@ -887,7 +936,7 @@ fn run_pipeline(
         let next = original.mode.next();
         tracing::warn!("autoteste: {} (modo {}) não devolveu o 1º quadro; tentando modo {next}", original.enc.info.name, original.mode);
         drop(original);
-        original = build_original(&d3d, s, src, initial_kbps, next)?;
+        original = build_original(&d3d, s, src, initial_kbps, next, low_latency)?;
     }
     drop(first);
 
@@ -912,6 +961,7 @@ fn run_pipeline(
     let (mut w_frames, mut w_bytes, mut w_src, mut w_ms) = (0u32, 0u64, 0u32, 0f64);
     let mut keyframes = 0u64;
     let mut stalls: Vec<Instant> = Vec::new();
+    let mut encoder_bound_secs = 0u32;
 
     while !shared.stop.load(Ordering::Relaxed) {
         match rx.try_recv() {
@@ -937,13 +987,14 @@ fn run_pipeline(
 
         // As camadas extras usam o mesmo tipo de encoder que já se provou funcionar na original.
         let mode = original.mode;
+        let ll = low_latency;
         economy.manage(shared, want_economy, || {
-            Layer::new(&d3d, LAYER_ECONOMY, VideoCodec::H264, ew, eh, s.fps.min(30), ECONOMY_KBPS, mode)
+            Layer::new(&d3d, LAYER_ECONOMY, VideoCodec::H264, ew, eh, s.fps.min(30), ECONOMY_KBPS, mode, ll)
         });
         let medium_fps = original.enc.config.fps;
         let medium_rate = medium_kbps(original.kbps);
         medium.manage(shared, want_medium, || {
-            Layer::new(&d3d, LAYER_MEDIUM, VideoCodec::H264, mw, mh, medium_fps, medium_rate, mode)
+            Layer::new(&d3d, LAYER_MEDIUM, VideoCodec::H264, mw, mh, medium_fps, medium_rate, mode, ll)
         });
 
         let wait_ms = if want_original || want_economy || want_medium { 5 } else { 25 };
@@ -983,16 +1034,7 @@ fn run_pipeline(
                     original.mode
                 };
                 tracing::warn!("encoder {} (modo {}) {why}; recriando no modo {mode}", original.enc.info.name, original.mode);
-                let carry = original.last_nv12.clone();
-                let old_dims = (original.enc.config.width, original.enc.config.height);
-                let kbps = original.kbps;
-                drop(original);
-                original = build_original(&d3d, s, src, kbps, mode)?;
-                // A última imagem só serve se o tamanho não mudou (o modo software reduz para 720p).
-                if let Some(t) = carry.filter(|_| old_dims == (original.enc.config.width, original.enc.config.height)) {
-                    original.pending = Some((t, now_us()));
-                    original.pending_since = Some(Instant::now());
-                }
+                original = rebuild_original(&d3d, s, src, original, mode, low_latency)?;
                 announce_original(shared, &original, &d3d.adapter_key);
                 // Ao subir para compatível/software a camada 720p deixa de existir.
                 host.set_medium_available(medium_possible(&original));
@@ -1014,14 +1056,40 @@ fn run_pipeline(
             }
             medium.set_kbps(shared, medium_kbps(effective_kbps));
 
+            let enc_fps = w_frames as f32 / el.as_secs_f32();
+            let src_fps = w_src as f32 / el.as_secs_f32();
+            let encode_ms = if w_frames > 0 { (w_ms / w_frames as f64) as f32 } else { 0.0 };
+            // Baixa latência virou gargalo (1 quadro em voo e encoder lento): recria sem ela. Fica
+            // lembrado por placa até fechar o app. 480p e 720p são recriadas no próximo ciclo, também sem ela.
+            if original.enc.config.low_latency && encoder_bound(src_fps, original.enc.config.fps, enc_fps, encode_ms) {
+                encoder_bound_secs += 1;
+            } else {
+                encoder_bound_secs = 0;
+            }
+            if encoder_bound_secs >= ENCODER_BOUND_SECS {
+                encoder_bound_secs = 0;
+                low_latency = false;
+                NO_LOW_LATENCY.lock().unwrap().push(d3d.adapter_key.clone());
+                tracing::info!(
+                    "encoder {} limitado a {enc_fps:.0} fps com a fonte em {src_fps:.0} fps ({encode_ms:.0} ms por quadro); recriando sem baixa latência",
+                    original.enc.info.name
+                );
+                let mode = original.mode;
+                original = rebuild_original(&d3d, s, src, original, mode, false)?;
+                announce_original(shared, &original, &d3d.adapter_key);
+                host.request_keyframe_immediate(LAYER_ORIGINAL);
+                economy.layer = None;
+                medium.layer = None;
+            }
+
             let mut st = shared.stats.lock().unwrap();
-            st.fps = w_frames as f32 / el.as_secs_f32();
-            st.source_fps = w_src as f32 / el.as_secs_f32();
+            st.fps = enc_fps;
+            st.source_fps = src_fps;
             st.kbps = (w_bytes as f64 * 8.0 / el.as_secs_f64() / 1000.0) as u32;
             st.target_kbps = target_kbps;
             st.effective_kbps = effective_kbps;
             st.abr_active = effective_kbps < target_kbps;
-            st.encode_ms = if w_frames > 0 { (w_ms / w_frames as f64) as f32 } else { 0.0 };
+            st.encode_ms = encode_ms;
             st.keyframes = keyframes;
             st.economy_active = economy.layer.is_some();
             st.economy_kbps = economy.take_kbps(el);
@@ -1086,5 +1154,21 @@ mod tests {
         assert_eq!(medium_kbps(12000), 4500); // teto
         assert_eq!(medium_kbps(3000), 2000); // piso
         assert_eq!(medium_kbps(2000), 1500); // ABR derrubou a original: nunca acima de 3/4 dela
+    }
+
+    #[test]
+    fn encoder_bound_only_when_the_encoder_is_the_bottleneck() {
+        // Medido na RX 9070 XT com baixa latência: fonte 45 fps, encoder 26 fps a ~27 ms por quadro.
+        assert!(encoder_bound(45.0, 60, 26.0, 27.3));
+        // Sem baixa latência na mesma placa: acompanha a fonte.
+        assert!(!encoder_bound(45.0, 60, 45.0, 12.4));
+        // Encoder rápido em 60 fps.
+        assert!(!encoder_bound(60.0, 60, 59.0, 5.6));
+        // Tela quase parada: pouco quadro não é gargalo.
+        assert!(!encoder_bound(8.0, 60, 4.0, 30.0));
+        // Fonte acima do limite configurado (30 fps): compara com 30, não com a fonte.
+        assert!(!encoder_bound(60.0, 30, 29.0, 20.0));
+        // Quadros perdidos por outro motivo, com o encoder folgado: não é o encoder.
+        assert!(!encoder_bound(45.0, 60, 30.0, 6.0));
     }
 }
