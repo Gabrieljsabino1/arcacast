@@ -15,6 +15,13 @@ Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz
 - **~1 s de tela preta ao entrar:** os quadros vão em streams QUIC paralelos e o quadro seguinte (pequeno) costumava chegar antes do keyframe (grande). O espectador achava que tinha perdido o keyframe, pedia outro, e o host pulava quadros até o próximo (intervalo mínimo de 1,2 s). Agora quadros que chegam antes do keyframe da camada esperam por ele (até 1 s, 30 quadros) e entram na fila de reordenação. Restos da camada anterior ainda em trânsito também não fazem mais o espectador "voltar" para ela. Medido no mesmo PC: descartes na entrada de 68 → 0, e o primeiro segundo passa de 0 para 60 fps.
 - Sem mudança no fio (protocolo continua v5): as correções do host valem com espectadores na 1.1.0, e as do espectador com hosts na 1.1.0.
 
+### Aviso claro quando a câmera não liga
+- Antes, quem transmitia a webcam via só o texto do Windows (ex.: "a câmera parou de responder: Falha do Hardware MFT ao iniciar streaming devido à falta de recursos de hardware. (0xC00D3704)", visto num log real). Agora a faixa de aviso da prévia diz o que fazer:
+  - **Câmera bloqueada na privacidade do Windows** (lido no registro, `ConsentStore\webcam`: geral, apps da área de trabalho ou política da máquina, ou `E_ACCESSDENIED`): explica onde liberar e mostra o botão **Abrir configurações da câmera** (`ms-settings:privacy-webcam`).
+  - **Câmera ocupada** (`0xC00D3704` e câmera tomada por outro app): pede para fechar o outro app (Discord, Teams, navegador, app Câmera); a transmissão já tenta de novo sozinha.
+  - O botão "Trocar janela" vira "Trocar fonte" nesses casos.
+- `HostStatus.errorKind` (`camera_privacy` | `camera_busy`) para a interface não depender do texto do erro. Prévia sem backend: `?campriv` ou `?cambusy` na URL.
+
 ## v1.1.0 (2026-12-02) — Camada 720p e transmissão sem queda de fps
 
 ### Camada 720p no ABR

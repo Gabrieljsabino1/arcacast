@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use arca_capture::audio::{AudioMixer, LoopbackMode, ProcessLoopback, SourceBuffer};
-use arca_capture::video::{output_size, CaptureTarget, Nv12Converter, VideoSource, D3D};
+use arca_capture::video::{output_size, CameraProblem, CaptureTarget, Nv12Converter, VideoSource, D3D};
 use arca_codec::audio::AudioEncoder;
 use arca_codec::{EncoderConfig, FramePacer, HwEncoder, VideoCodec};
 use arca_net::media::{now_us, MediaHost, VideoPacket, ViewerStats};
@@ -141,6 +141,8 @@ pub struct HostStats {
     pub medium_kbps: u32,
     pub audio_peaks: Vec<(String, f32)>,
     pub error: Option<String>,
+    /// Código estável do erro quando a interface tem um aviso próprio (ex.: `camera_privacy`).
+    pub error_kind: Option<&'static str>,
     pub source_paused: bool,
     pub encoder_mode: EncoderMode,
     /// Placa + driver em uso (para o app lembrar o modo de encoder que funcionou).
@@ -381,7 +383,11 @@ fn video_thread(shared: Arc<Shared>, mut settings: VideoSettings, rx: Receiver<V
                     let _ = r.send(Err(e));
                     return;
                 }
-                shared.stats.lock().unwrap().error = Some(format!("{e:#}"));
+                {
+                    let mut st = shared.stats.lock().unwrap();
+                    st.error = Some(format!("{e:#}"));
+                    st.error_kind = CameraProblem::find(&e).map(CameraProblem::code);
+                }
                 // Antes ficava parado até alguém mudar a fonte. Agora tenta de novo sozinho (com espera
                 // crescente): cobre o driver de vídeo reiniciando, a GPU sendo trocada e a janela que
                 // voltou a gerar imagem. Mudar a fonte continua funcionando na hora.
@@ -985,6 +991,7 @@ fn run_pipeline(
         st.target_kbps = initial_kbps;
         st.effective_kbps = initial_kbps;
         st.error = None;
+        st.error_kind = None;
     }
     if let Some(r) = ready.take() {
         let _ = r.send(Ok(()));
@@ -1133,6 +1140,7 @@ fn run_pipeline(
             st.medium_kbps = medium.take_kbps(el);
             st.source_paused = last_frame.elapsed() > Duration::from_secs(2);
             st.error = if !s.target.is_alive() { Some("a janela compartilhada foi fechada".into()) } else { None };
+            st.error_kind = None;
             window = Instant::now();
             (w_frames, w_bytes, w_src, w_ms) = (0, 0, 0, 0.0);
         }
