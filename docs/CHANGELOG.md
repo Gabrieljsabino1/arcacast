@@ -2,7 +2,7 @@
 
 Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz).
 
-## Não lançado
+## v1.1.0 (2026-12-02) — Camada 720p e transmissão sem queda de fps
 
 ### Camada 720p no ABR
 - **720p antes de 480p:** quando a conexão de um espectador não aguenta a original (ex.: 1080p), o ABR agora desce primeiro para uma camada **720p** (`LAYER_MEDIUM`, H.264, mesmo fps da original, ~45 % do bitrate alvo entre 2 e 4,5 Mbps). Só se continuar ruim na 720p por 2 s ele desce para a 480p. A volta é degrau por degrau (480p → 720p → original) a cada período limpo (30 s, depois 60, 120, 240 s nas próximas vezes que sair da original). Antes ia direto da original para 480p.

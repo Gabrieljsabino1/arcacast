@@ -1,6 +1,6 @@
 # CLAUDE.md — Guia de Contexto e Decisões Técnicas do ArcaCast
 
-Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.0.1)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
+Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.1.0)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
 
 > **Regra de handoff:** toda mudança relevante atualiza **este arquivo** (o porquê) e o **`docs/CHANGELOG.md`** (o quê, versão mais nova no topo). Antes de mexer, leia os dois e confirme o estado real compilando e testando (comandos na seção 4).
 
@@ -13,7 +13,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 
 ---
 
-## 2. Histórico de Modificações (v0.2 → v1.0.1) e Por Que Foram Feitas
+## 2. Histórico de Modificações (v0.2 → v1.1.0) e Por Que Foram Feitas
 
 ### A. Prévia Local do Host em 60 FPS (Zero-Copy) & Corte de Carga em GPU/CPU (v0.3.0)
 - **Problema na v0.2:** A prévia de quem transmitia era gerada a **1 FPS** copiando a textura nativa inteira (8–33 MB) para RAM com `CopyResource` + `Map(D3D11_MAP_READ)` síncrono dentro da thread crítica `arca-video`, com downscale e JPEG na CPU e Base64 via JSON IPC. Retorno visual travado e *pipeline stalls* de GPU a cada 1 s.
@@ -54,7 +54,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 - **`crates/arca-codec/src/video.rs`:** tenta `LowDelayVBR` → `PeakConstrainedVBR` → `UnconstrainedVBR` → `CBR` (o NVENC rejeita `LowDelayVBR` em vários drivers), injeta `MF_MT_MPEG_SEQUENCE_HEADER` (SPS/PPS) em keyframes H.264 quando necessário e cai para o **encoder H.264 de software do Windows** se não houver hardware. Se entrar alguém sem AV1/HEVC, cai para H.264.
 - **`crates/arca-capture/src/audio/render.rs`:** `AudioPlayer` monitora `AUDCLNT_E_DEVICE_INVALIDATED` e o endpoint padrão a cada 1,5 s, reabrindo o áudio quando o espectador troca de fone/caixa.
 - ⚠️ Só AMD foi testada em hardware real até agora; NVIDIA e Intel seguem sem validação.
-- **Baixa latência que vira gargalo (*não lançado*, `encoder_bound` / `NO_LOW_LATENCY` em `host.rs`, `EncoderConfig::low_latency`):** com `MF_LOW_LATENCY` + `AVLowLatencyMode`, o MFT da AMD (RX 9070 XT) só pede o próximo quadro depois de devolver o anterior (1 em voo). Com tão pouca carga a placa baixa o clock do encoder, cada quadro passa de ~5,5 ms para ~27 ms, e a transmissão cai para ~26 fps com a fonte em 45, ~20 s depois de começar (ou em ~3 s com a placa "quente"). Sem baixa latência o MFT aceita 3 quadros, fica em ~12 ms por quadro e acompanha a fonte; o atraso captura→chegada **caiu** de ~47 para ~22 ms. CBR com baixa latência não resolve. `Flush` do contexto D3D depois da conversão também não. Como NVIDIA/Intel não foram testadas, o modo normal continua começando com baixa latência; se por 3 s seguidos o encoder for o gargalo (codifica < 80 % do que a fonte entrega e ocupa > 80 % do intervalo entre quadros), a original é recriada sem baixa latência (1 keyframe), a 480p também, e a placa fica lembrada até fechar o app (próxima transmissão já começa sem). Para medir: `arca stream host` numa janela de padrão de teste por 60 s+ e olhar `fps` vs `fonte` e `enc`.
+- **Baixa latência que vira gargalo (*v1.1.0*, `encoder_bound` / `NO_LOW_LATENCY` em `host.rs`, `EncoderConfig::low_latency`):** com `MF_LOW_LATENCY` + `AVLowLatencyMode`, o MFT da AMD (RX 9070 XT) só pede o próximo quadro depois de devolver o anterior (1 em voo). Com tão pouca carga a placa baixa o clock do encoder, cada quadro passa de ~5,5 ms para ~27 ms, e a transmissão cai para ~26 fps com a fonte em 45, ~20 s depois de começar (ou em ~3 s com a placa "quente"). Sem baixa latência o MFT aceita 3 quadros, fica em ~12 ms por quadro e acompanha a fonte; o atraso captura→chegada **caiu** de ~47 para ~22 ms. CBR com baixa latência não resolve. `Flush` do contexto D3D depois da conversão também não. Como NVIDIA/Intel não foram testadas, o modo normal continua começando com baixa latência; se por 3 s seguidos o encoder for o gargalo (codifica < 80 % do que a fonte entrega e ocupa > 80 % do intervalo entre quadros), a original é recriada sem baixa latência (1 keyframe), a 480p também, e a placa fica lembrada até fechar o app (próxima transmissão já começa sem). Para medir: `arca stream host` numa janela de padrão de teste por 60 s+ e olhar `fps` vs `fonte` e `enc`.
 
 ### F. Instância Única, Modal ao Fechar, Sons e Ícones de Perfil (v0.3.1)
 - **Instância única (`src-tauri/src/single_instance.rs`):** Mutex + Event nomeados (`Local\ArcaCast_SingleInstance_*`); abrir de novo foca a janela existente. Respeita `ARCA_PROFILE` para testes multi-instância.
@@ -102,7 +102,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 - **Novidades (`src/releaseNotes.ts` + `NotesModal`):** texto para o usuário, separado do CHANGELOG técnico. Toda versão nova precisa de uma entrada lá.
 - **Log (`src-tauri/src/logging.rs`):** arquivo em `%APPDATA%\ArcaCast\logs\arcacast[-perfil].log`, gira em 4 MB, inclui pânicos. `diagnostics` monta o relatório de Ajustes (GPUs via DXGI com versão do driver, encoders, estado, log recente).
 
-### L. Camada 720p no ABR (não lançado, protocolo v5)
+### L. v1.1.0 — Camada 720p no ABR (protocolo v5)
 - **Por que:** com a conexão de um espectador ruim na original 1080p, o ABR mandava direto para 480p, uma queda grande demais para quem só precisava de um pouco menos de banda. Pedido (contribuição externa): degrau intermediário em 720p e volta para a original quando estabilizar.
 - **Como:** `LAYER_MEDIUM = 2` em `arca-proto` (os números das camadas não seguem a ordem de qualidade; `LAYER_COUNT`, `layer_index` e `clamp_layer` cuidam dos vetores e de valores desconhecidos). O `HostSession` cria a 720p sob demanda com `OnDemandLayer` (a mesma estrutura agora cuida da 480p). `MediaHost::set_medium_available` diz se a 720p existe (original > 720p); sem ela, `served_layer` entrega a original a quem pede 720p, e quem estava na 720p é movido para a original. O `AbrController` desce um degrau por vez (original → 720p → 480p, 2 s de congestionamento por degrau) e sobe um degrau por vez a cada período limpo.
 - 720p e 480p saem sempre direto da origem (repassadores só repassam a original), e quem tem filhos na árvore nunca é rebaixado.
