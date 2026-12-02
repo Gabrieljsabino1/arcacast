@@ -8,7 +8,7 @@ use arca_capture::video::{list_monitors, list_windows, CaptureTarget};
 use arca_engine::{AudioSelection, HostConfig, HostSession, VideoSettings, ViewerSession, VideoSink, WatchOptions};
 use arca_net::media::{HostEvent, JoinPolicy, MediaHost};
 use arca_net::identity;
-use arca_proto::{Codec, Control, VideoHeader, ALPN_MEDIA};
+use arca_proto::{Codec, Control, VideoHeader, ALPN_MEDIA, LAYER_ECONOMY, LAYER_MEDIUM, LAYER_ORIGINAL};
 use bytes::Bytes;
 use clap::Subcommand;
 
@@ -64,6 +64,9 @@ pub enum StreamCmd {
         /// Pede a camada econômica (480p)
         #[arg(long)]
         economy: bool,
+        /// Pede a camada intermediária (720p)
+        #[arg(long, conflicts_with = "economy")]
+        medium: bool,
     },
 }
 
@@ -74,7 +77,10 @@ pub fn run(cmd: StreamCmd) -> Result<()> {
             StreamCmd::Host { profile, window, monitor, audio, codec, height, fps, bitrate, secs, max_direct, ask, encoder_mode } => {
                 host(profile, window, monitor, audio, codec, height, fps, bitrate, secs, max_direct, ask, encoder_mode).await
             }
-            StreamCmd::Watch { host, profile, secs, out, relay_slots, economy } => watch(host, profile, secs, out, relay_slots, economy).await,
+            StreamCmd::Watch { host, profile, secs, out, relay_slots, economy, medium } => {
+                let layer = if medium { LAYER_MEDIUM } else if economy { LAYER_ECONOMY } else { LAYER_ORIGINAL };
+                watch(host, profile, secs, out, relay_slots, layer).await
+            }
         }
     })
 }
@@ -215,7 +221,7 @@ impl VideoSink for FileSink {
     }
 }
 
-async fn watch(host: String, profile: Option<String>, secs: u64, out: Option<PathBuf>, relay_slots: usize, economy: bool) -> Result<()> {
+async fn watch(host: String, profile: Option<String>, secs: u64, out: Option<PathBuf>, relay_slots: usize, layer: u8) -> Result<()> {
     let key = identity::default_identity(profile.as_deref())?;
     let ep = arca_net::bind(key, vec![ALPN_MEDIA.to_vec()]).await?;
     let host: iroh::EndpointId = host.parse()?;
@@ -233,7 +239,7 @@ async fn watch(host: String, profile: Option<String>, secs: u64, out: Option<Pat
     let opts = WatchOptions {
         name,
         color: "#8A8F98".into(),
-        layer: economy as u8,
+        layer,
         decoders: vec![Codec::H264, Codec::Hevc, Codec::Av1],
     };
     let session = ViewerSession::start(&ep, host, opts, sink, relay).await?;

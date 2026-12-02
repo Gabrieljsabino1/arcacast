@@ -28,9 +28,17 @@ const ECONOMY_KBPS: u32 = 1200;
 /// Camada intermediária: primeiro degrau do ABR quando a original pesa para um espectador.
 const MEDIUM_HEIGHT: u32 = 720;
 
-/// Bitrate da 720p a partir do alvo da original (~45 %, entre 2 e 4,5 Mbps).
-fn medium_kbps(target_kbps: u32) -> u32 {
-    (target_kbps * 45 / 100).clamp(2000, 4500)
+/// Bitrate da 720p a partir do bitrate atual da original (~45 %, entre 2 e 4,5 Mbps), nunca acima de
+/// 3/4 dela: quando o ABR reduz a original por causa do upload de quem transmite, a 720p desce junto.
+fn medium_kbps(original_kbps: u32) -> u32 {
+    (original_kbps * 45 / 100).clamp(2000, 4500).min(original_kbps * 3 / 4)
+}
+
+/// A 720p só existe com a original acima de 720p e o encoder no modo normal. Nos modos compatível e
+/// software (placas antigas, como a RX 550 da v1.0.1) um terceiro encoder em 60 fps pode travar a placa
+/// justamente quando a rede de alguém já está ruim; aí o ABR desce direto para a 480p, como antes.
+fn medium_possible(original: &Layer) -> bool {
+    original.mode == EncoderMode::Auto && original.enc.config.height > MEDIUM_HEIGHT
 }
 /// O encoder de software roda no processador: acima disso PCs mais antigos engasgam (e o áudio junto).
 const SOFTWARE_MAX_HEIGHT: u32 = 720;
@@ -598,6 +606,18 @@ impl OnDemandLayer {
         }
     }
 
+    /// Ajusta o bitrate da camada ao vivo (segue a original quando o ABR ou quem transmite muda a dela).
+    fn set_kbps(&mut self, shared: &Shared, kbps: u32) {
+        let Some(l) = self.layer.as_mut() else { return };
+        if l.kbps == kbps {
+            return;
+        }
+        l.enc.set_bitrate(kbps * 1000);
+        l.kbps = kbps;
+        shared.info.lock().unwrap().video[self.id as usize] = Some(l.info());
+        shared.publish_info();
+    }
+
     fn take_kbps(&mut self, el: Duration) -> u32 {
         let kbps = (self.bytes as f64 * 8.0 / el.as_secs_f64() / 1000.0) as u32;
         self.bytes = 0;
@@ -873,8 +893,7 @@ fn run_pipeline(
 
     let mut economy = OnDemandLayer::new(LAYER_ECONOMY, "480p");
     let mut medium = OnDemandLayer::new(LAYER_MEDIUM, "720p");
-    // A 720p só faz sentido se a original for maior (com qualidade 720p ou encoder de software não há).
-    host.set_medium_available(original.enc.config.height > MEDIUM_HEIGHT);
+    host.set_medium_available(medium_possible(&original));
     announce_original(shared, &original, &d3d.adapter_key);
     {
         let mut st = shared.stats.lock().unwrap();
@@ -922,7 +941,7 @@ fn run_pipeline(
             Layer::new(&d3d, LAYER_ECONOMY, VideoCodec::H264, ew, eh, s.fps.min(30), ECONOMY_KBPS, mode)
         });
         let medium_fps = original.enc.config.fps;
-        let medium_rate = medium_kbps(shared.bitrate_kbps.load(Ordering::Relaxed));
+        let medium_rate = medium_kbps(original.kbps);
         medium.manage(shared, want_medium, || {
             Layer::new(&d3d, LAYER_MEDIUM, VideoCodec::H264, mw, mh, medium_fps, medium_rate, mode)
         });
@@ -975,8 +994,8 @@ fn run_pipeline(
                     original.pending_since = Some(Instant::now());
                 }
                 announce_original(shared, &original, &d3d.adapter_key);
-                // O modo software reduz a original para 720p: aí a camada 720p deixa de existir.
-                host.set_medium_available(original.enc.config.height > MEDIUM_HEIGHT);
+                // Ao subir para compatível/software a camada 720p deixa de existir.
+                host.set_medium_available(medium_possible(&original));
                 host.request_keyframe_immediate(LAYER_ORIGINAL);
             }
         }
@@ -993,6 +1012,7 @@ fn run_pipeline(
                 shared.info.lock().unwrap().video[0] = Some(original.info());
                 shared.publish_info();
             }
+            medium.set_kbps(shared, medium_kbps(effective_kbps));
 
             let mut st = shared.stats.lock().unwrap();
             st.fps = w_frames as f32 / el.as_secs_f32();
@@ -1053,5 +1073,18 @@ fn audio_loop(sources: Vec<Arc<SourceBuffer>>, host: &MediaHost, stop: &AtomicBo
     match err {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn medium_bitrate_follows_original() {
+        assert_eq!(medium_kbps(8000), 3600); // ~45 % da original
+        assert_eq!(medium_kbps(12000), 4500); // teto
+        assert_eq!(medium_kbps(3000), 2000); // piso
+        assert_eq!(medium_kbps(2000), 1500); // ABR derrubou a original: nunca acima de 3/4 dela
     }
 }

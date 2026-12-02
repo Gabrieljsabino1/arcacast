@@ -5,7 +5,8 @@ Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz
 ## Não lançado — Camada 720p no ABR
 - **720p antes de 480p:** quando a conexão de um espectador não aguenta a original (ex.: 1080p), o ABR agora desce primeiro para uma camada **720p** (`LAYER_MEDIUM`, H.264, mesmo fps da original, ~45 % do bitrate alvo entre 2 e 4,5 Mbps). Só se continuar ruim na 720p por 2 s ele desce para a 480p. A volta é degrau por degrau (480p → 720p → original) a cada período limpo (30 s, depois 60, 120, 240 s nas próximas vezes que sair da original). Antes ia direto da original para 480p.
 - **Opção 720p para quem assiste:** o seletor de qualidade do bloco de vídeo tem **Original / Intermediária · 720p / Econômica · 480p**, trocando ao vivo sem reconectar. O selo mostra `720p · AUTO` e o aviso diz para qual qualidade a tela foi.
-- A 720p é codificada sob demanda (como a 480p) e só existe quando a original é maior que 720p. Com qualidade 720p, ou com o encoder em modo software (limitado a 720p), quem pede 720p recebe a original, e o ABR desce direto para 480p.
+- A 720p é codificada sob demanda (como a 480p) e só existe quando a original é maior que 720p e o encoder está no modo normal. Com qualidade 720p, ou com o encoder em modo compatível ou software (placas antigas), quem pede 720p recebe a original, e o ABR desce direto para 480p.
+- O bitrate da 720p acompanha o da original ao vivo (~45 %, entre 2 e 4,5 Mbps, nunca acima de 3/4 dela): quando o ABR reduz a original por upload fraco, a 720p desce junto.
 - Camadas sob demanda com falha ao criar o encoder tentam de novo a cada 5 s (antes tentavam a cada ciclo de ~5 ms, enchendo o log).
 - Telemetria de quem transmite mostra `+720p` quando a camada está ativa, e o upload estimado inclui ela.
 - **Protocolo v5** (`PROTOCOL_VERSION` 4 → 5): uma v4 não sabe o que é a camada 2, então todos na sala precisam estar na versão nova.
