@@ -85,11 +85,12 @@ const host = (): HostStatus | null => mockHosting ? ({
   title: 'Final do Brasileirão AO VIVO',
   width: 1920, height: 1080, encoder: 'AMDh264Encoder', fps: 59.9, sourceFps: 60,
   kbps: 6800, targetKbps: 7000, effectiveKbps: 7000, abrActive: false,
-  encodeMs: 4.8, keyframes: 3, economyActive: false, economyKbps: 0, error: null, sourcePaused: false,
+  encodeMs: 4.8, keyframes: 3, economyActive: false, economyKbps: 0, mediumActive: false, mediumKbps: 0,
+  error: null, sourcePaused: false,
   audio: [{ name: 'Google Chrome', peak: wave(3) }],
   members: [
-    { id: '1', name: 'Babi', color: '#C792EA', via: null, economy: false, direct: true, rttMs: 14, kbps: 6750 },
-    { id: '2', name: 'Rafa', color: '#6EA8FE', via: null, economy: false, direct: true, rttMs: 22, kbps: 6700 },
+    { id: '1', name: 'Babi', color: '#C792EA', via: null, quality: 'original', direct: true, rttMs: 14, kbps: 6750 },
+    { id: '2', name: 'Rafa', color: '#6EA8FE', via: null, quality: 'original', direct: true, rttMs: 22, kbps: 6700 },
   ],
   directCount: 2, uploadKbps: 13600, pending, policy: 'contacts', maxDirect: 4,
 }) : null;
@@ -97,11 +98,13 @@ const host = (): HostStatus | null => mockHosting ? ({
 const viewer: ViewerStatus = {
   connected: true, direct: true, relayBlocked: false, rttMs: 18, fps: 60, kbps: 6800,
   videoLatencyMs: 19, audioBufferMs: 40, audioLost: 0, audioRecovered: 0, ended: null,
-  viaRelay: false, relayingTo: 1, economy: false, autoEconomy: false,
+  viaRelay: false, relayingTo: 1, quality: 'original', autoLayer: false,
 };
-// Pré-visualização do aviso de 480p automático: abra a UI com ?autoeco na URL.
-if (typeof location !== 'undefined' && location.search.includes('autoeco')) {
-  Object.assign(viewer, { economy: true, autoEconomy: true });
+// Pré-visualização do aviso de rebaixamento automático: abra a UI com ?auto720 ou ?autoeco na URL.
+if (typeof location !== 'undefined' && location.search.includes('auto720')) {
+  Object.assign(viewer, { quality: 'medium', autoLayer: true });
+} else if (typeof location !== 'undefined' && location.search.includes('autoeco')) {
+  Object.assign(viewer, { quality: 'economy', autoLayer: true });
 }
 let closeAction = 'ask';
 let roomPassword: string | null = null;

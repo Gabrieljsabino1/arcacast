@@ -19,6 +19,16 @@ pub async fn bind(secret: SecretKey, alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
     Ok(ep)
 }
 
+/// Testes: `bind` e espera o endpoint ficar online (relay de casa conectado e endereço publicado na
+/// DNS da n0). Sem isso, conectar logo depois do `bind` dava "No addressing information available"
+/// em redes com mais latência até a n0 (publicar levava ~0,9 s).
+#[cfg(test)]
+pub(crate) async fn bind_online(secret: SecretKey, alpns: Vec<Vec<u8>>) -> Endpoint {
+    let ep = bind(secret, alpns).await.expect("bind");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(15), ep.online()).await;
+    ep
+}
+
 /// Descrição curta do caminho em uso por uma conexão.
 pub fn describe_paths(conn: &iroh::endpoint::Connection) -> String {
     let paths = conn.paths();

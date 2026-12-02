@@ -2,6 +2,23 @@
 
 Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz).
 
+## Não lançado
+
+### Camada 720p no ABR
+- **720p antes de 480p:** quando a conexão de um espectador não aguenta a original (ex.: 1080p), o ABR agora desce primeiro para uma camada **720p** (`LAYER_MEDIUM`, H.264, mesmo fps da original, ~45 % do bitrate alvo entre 2 e 4,5 Mbps). Só se continuar ruim na 720p por 2 s ele desce para a 480p. A volta é degrau por degrau (480p → 720p → original) a cada período limpo (30 s, depois 60, 120, 240 s nas próximas vezes que sair da original). Antes ia direto da original para 480p.
+- **Opção 720p para quem assiste:** o seletor de qualidade do bloco de vídeo tem **Original / Intermediária · 720p / Econômica · 480p**, trocando ao vivo sem reconectar. O selo mostra `720p · AUTO` e o aviso diz para qual qualidade a tela foi.
+- A 720p é codificada sob demanda (como a 480p) e só existe quando a original é maior que 720p e o encoder está no modo normal. Com qualidade 720p, ou com o encoder em modo compatível ou software (placas antigas), quem pede 720p recebe a original, e o ABR desce direto para 480p.
+- O bitrate da 720p acompanha o da original ao vivo (~45 %, entre 2 e 4,5 Mbps, nunca acima de 3/4 dela): quando o ABR reduz a original por upload fraco, a 720p desce junto.
+- Camadas sob demanda com falha ao criar o encoder tentam de novo a cada 5 s (antes tentavam a cada ciclo de ~5 ms, enchendo o log).
+- Telemetria de quem transmite mostra `+720p` quando a camada está ativa, e o upload estimado inclui ela.
+- **Selo com a qualidade recebida de verdade:** quando o host serve outra camada que não a pedida (720p sem a camada 720p, ou 720p/480p pedida a um repassador), ele avisa com `Control::LayerChanged { auto: false }`, no `Hello` e no `SetLayer` (mensagem que já existia, sem mudar o fio). O selo e o menu de qualidade mostram a camada recebida, e a opção 720p some quando a original já tem 720p ou menos.
+- **Novidades 1.1.0** em `releaseNotes.ts` (o número de versão do app muda no lançamento).
+- **Protocolo v5** (`PROTOCOL_VERSION` 4 → 5): uma v4 não sabe o que é a camada 2, então todos na sala precisam estar na versão nova.
+
+### Transmissão não cai mais para ~26 fps
+- **Encoder limitado pelo modo de baixa latência:** na AMD, ~20 s depois de começar, a transmissão caía de ~45 para ~26 fps (mesmo sem ninguém assistindo): no modo de baixa latência o encoder só aceita 1 quadro por vez e a placa baixa o clock dele (~27 ms por quadro). Agora, se por 3 s seguidos o encoder for o gargalo, ele é recriado sem baixa latência e passa a aceitar 3 quadros: medido 45 fps estáveis (a fonte inteira) por mais de 60 s, ~11 ms por quadro e atraso captura→chegada de ~22 ms (antes ~47 ms). A decisão fica lembrada por placa até fechar o app. NVIDIA/Intel começam como antes e só mudam se o mesmo gargalo aparecer.
+- `EncoderConfig` ganhou `low_latency`; o log do encoder mostra "· baixa latência" quando ativo e registra a troca.
+
 ## v1.0.1 (2026-11-28) — Salas com senha e PCs mais antigos
 - **Salas com senha:** ao criar a sala (agora abre uma janelinha com "Quem pode entrar" e a senha) ou ao transmitir, dá para definir uma senha. Quem entra digita a senha; quem acerta entra direto, sem pedir aceitação. 5 erros bloqueiam a pessoa por 10 minutos. O dono troca ou tira a senha na lateral da sala, e o cabeçalho mostra "COM SENHA". Numa sala com senha, a transmissão só aceita quem passou pela sala (o código de quem transmite não serve de atalho). Salas sem senha continuam abertas para quem ainda está na 1.0.0; nas com senha, a 1.0.0 não consegue entrar.
 - **Novidades e versão:** canto inferior esquerdo da tela inicial com "Novidades" (o que mudou em cada versão, com uma bolinha até a pessoa ver a da versão atual) e "ArcaCast vX.Y.Z".

@@ -754,13 +754,30 @@ pub fn request_preview_keyframe(state: State<'_, AppState>) {
     }
 }
 
+/// Nome da qualidade na UI (`Quality` em `api.ts`) para cada camada de vídeo.
+fn layer_quality(layer: u8) -> &'static str {
+    match layer {
+        arca_proto::LAYER_ECONOMY => "economy",
+        arca_proto::LAYER_MEDIUM => "medium",
+        _ => "original",
+    }
+}
+
+fn quality_layer(quality: &str) -> u8 {
+    match quality {
+        "economy" => arca_proto::LAYER_ECONOMY,
+        "medium" => arca_proto::LAYER_MEDIUM,
+        _ => arca_proto::LAYER_ORIGINAL,
+    }
+}
+
 fn member_json(m: &Member, names: &std::collections::HashMap<[u8; 32], String>) -> Value {
     json!({
         "id": EndpointId::from_bytes(&m.id).map(|i| i.to_string()).unwrap_or_default(),
         "name": m.name,
         "color": m.color,
         "via": m.via.and_then(|v| names.get(&v).cloned()),
-        "economy": m.layer == arca_proto::LAYER_ECONOMY,
+        "quality": layer_quality(m.layer),
         "direct": m.direct_path,
         "rttMs": m.rtt_ms,
     })
@@ -785,7 +802,8 @@ pub fn host_status(state: State<'_, AppState>) -> Option<Value> {
         .collect();
     let direct_count = state.media.viewer_count();
     let orig_direct = vstats.iter().filter(|v| v.layer == 0 && !v.relay_blocked).count();
-    let eco_direct = vstats.iter().filter(|v| v.layer == 1 && !v.relay_blocked).count();
+    let eco_direct = vstats.iter().filter(|v| v.layer == arca_proto::LAYER_ECONOMY && !v.relay_blocked).count();
+    let mid_direct = vstats.iter().filter(|v| v.layer == arca_proto::LAYER_MEDIUM && !v.relay_blocked).count();
 
     Some(json!({
         "title": state.host_title.lock().unwrap().clone(),
@@ -793,6 +811,7 @@ pub fn host_status(state: State<'_, AppState>) -> Option<Value> {
         "kbps": s.kbps, "targetKbps": s.target_kbps, "effectiveKbps": s.effective_kbps, "abrActive": s.abr_active,
         "encodeMs": s.encode_ms, "keyframes": s.keyframes,
         "economyActive": s.economy_active, "economyKbps": s.economy_kbps,
+        "mediumActive": s.medium_active, "mediumKbps": s.medium_kbps,
         "error": s.error, "sourcePaused": s.source_paused,
         "audio": s.audio_peaks.iter().map(|(n, p)| json!({"name": n, "peak": p})).collect::<Vec<_>>(),
         "members": members_json(&members).into_iter().map(|mut m| {
@@ -804,7 +823,7 @@ pub fn host_status(state: State<'_, AppState>) -> Option<Value> {
             m
         }).collect::<Vec<_>>(),
         "directCount": direct_count,
-        "uploadKbps": s.kbps as usize * orig_direct + s.economy_kbps as usize * eco_direct,
+        "uploadKbps": s.kbps as usize * orig_direct + s.economy_kbps as usize * eco_direct + s.medium_kbps as usize * mid_direct,
         "pending": state.all_pending_requests().iter().map(|p| json!({"id": p.id.to_string(), "name": p.name, "color": p.color})).collect::<Vec<_>>(),
         "policy": policy_str(state.media.policy()),
         "maxDirect": state.media.max_direct(),
@@ -913,11 +932,7 @@ pub async fn watch(
     };
     let slots = AUTO_RELAY_SLOTS;
     let decoders = state.decoders.lock().unwrap().clone();
-    let layer = if quality.as_deref() == Some("economy") {
-        arca_proto::LAYER_ECONOMY
-    } else {
-        arca_proto::LAYER_ORIGINAL
-    };
+    let layer = quality_layer(quality.as_deref().unwrap_or("original"));
     let relay = (slots > 0 && layer == arca_proto::LAYER_ORIGINAL).then(|| {
         let (r, _ev) = MediaHost::new(state.ep.id(), false);
         r.set_max_direct(slots as usize);
@@ -937,11 +952,11 @@ pub async fn watch(
     Ok(())
 }
 
-/// Troca `ORIGINAL` <-> `480p` ao vivo na mesma conexão QUIC! Devolve `true` se trocou sem reconectar.
+/// Troca `ORIGINAL` / `720p` / `480p` ao vivo na mesma conexão QUIC. Devolve `true` se trocou sem reconectar.
 #[tauri::command]
 pub fn set_watch_quality(state: State<'_, AppState>, code: String, quality: String) -> CmdResult<bool> {
     let host = crate::code::decode(&code).map_err(err)?;
-    let layer = if quality == "economy" { arca_proto::LAYER_ECONOMY } else { arca_proto::LAYER_ORIGINAL };
+    let layer = quality_layer(&quality);
     let viewers = state.viewers.lock().unwrap();
     let Some(entry) = viewers.get(&host) else { return Ok(false) };
     Ok(entry.session.set_layer(layer))
@@ -984,8 +999,8 @@ pub fn viewer_status(state: State<'_, AppState>, code: Option<String>) -> Option
         "connected": s.connected, "direct": s.direct, "relayBlocked": s.relay_blocked,
         "rttMs": s.rtt_ms, "fps": s.fps, "kbps": s.kbps,
         "videoLatencyMs": s.video_latency_ms, "audioBufferMs": s.audio_buffer_ms,
-        "viaRelay": s.via_relay, "relayingTo": s.relaying_to, "economy": s.layer == arca_proto::LAYER_ECONOMY,
-        "autoEconomy": s.auto_economy,
+        "viaRelay": s.via_relay, "relayingTo": s.relaying_to, "quality": layer_quality(s.layer),
+        "autoLayer": s.auto_layer,
         "audioLost": s.audio_lost, "audioRecovered": s.audio_recovered, "ended": s.ended,
     }))
 }
@@ -1143,13 +1158,13 @@ pub async fn diagnostics(state: State<'_, AppState>, ui: Option<String>) -> CmdR
         .map(|(id, e)| {
             let s = e.session.stats();
             format!(
-                "assistindo {}: {} · rtt {:.0} ms · {:.0} fps · {} kbps · 480p={} · direto={} · áudio perdido {}",
+                "assistindo {}: {} · rtt {:.0} ms · {:.0} fps · {} kbps · camada {} · direto={} · áudio perdido {}",
                 id.fmt_short(),
                 if s.connected { "conectado" } else { "desconectado" },
                 s.rtt_ms,
                 s.fps,
                 s.kbps,
-                s.layer == arca_proto::LAYER_ECONOMY,
+                layer_quality(s.layer),
                 s.direct,
                 s.audio_lost
             )

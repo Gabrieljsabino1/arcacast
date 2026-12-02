@@ -10,7 +10,7 @@ use anyhow::Result;
 use arca_capture::audio::{AudioPlayer, SourceBuffer};
 use arca_codec::audio::AudioDecoder;
 use arca_net::media::{now_us, JoinOptions, MediaEvent, MediaHost, MediaViewer, VideoPacket};
-use arca_proto::{Codec, Control, Member, VideoHeader, LAYER_ECONOMY};
+use arca_proto::{Codec, Control, Member, VideoHeader, LAYER_ORIGINAL};
 use bytes::Bytes;
 use iroh::{Endpoint, EndpointId};
 use tokio::task::JoinHandle;
@@ -42,8 +42,8 @@ pub struct ViewerStats {
     pub via_relay: bool,
     pub relaying_to: u32,
     pub layer: u8,
-    /// O host rebaixou este espectador para 480p automaticamente (conexão não aguentava a original).
-    pub auto_economy: bool,
+    /// O host rebaixou este espectador (720p ou 480p) automaticamente: a conexão não aguentava.
+    pub auto_layer: bool,
 }
 
 pub struct ViewerSession {
@@ -202,7 +202,7 @@ impl ViewerSession {
                             }
                             MediaEvent::LayerChanged { layer, auto } => {
                                 layer2.store(layer, Ordering::Release);
-                                auto2.store(auto && layer == LAYER_ECONOMY, Ordering::Release);
+                                auto2.store(auto && layer != LAYER_ORIGINAL, Ordering::Release);
                                 tracing::info!("host trocou nossa camada para {layer} (auto={auto})");
                             }
                             MediaEvent::Ended(reason) => {
@@ -238,7 +238,7 @@ impl ViewerSession {
                         s.rtt_ms = v_arc.rtt_ms() as f32;
                         s.via_relay = via2.load(Ordering::Acquire);
                         s.layer = layer2.load(Ordering::Relaxed);
-                        s.auto_economy = auto2.load(Ordering::Relaxed);
+                        s.auto_layer = auto2.load(Ordering::Relaxed);
                         s.relaying_to = relay.as_ref().map(|r| r.viewer_count() as u32).unwrap_or(0);
                         let _ = v_arc.send(Control::ReceiverReport {
                             received_kbps: s.kbps,
@@ -264,10 +264,10 @@ impl ViewerSession {
         self.stats.lock().unwrap().clone()
     }
 
-    /// Tenta trocar a camada (`ORIGINAL` <-> `480p`) ao vivo na conexão atual.
-    /// Devolve `false` apenas se estivermos conectados num repassador e pedirmos `LAYER_ECONOMY` (que fica direto na origem).
+    /// Tenta trocar a camada (`ORIGINAL` / `720p` / `480p`) ao vivo na conexão atual.
+    /// Devolve `false` apenas se estivermos conectados num repassador e pedirmos 720p ou 480p (que saem direto da origem).
     pub fn set_layer(&self, layer: u8) -> bool {
-        if self.via_relay.load(Ordering::Acquire) && layer == LAYER_ECONOMY {
+        if self.via_relay.load(Ordering::Acquire) && layer != LAYER_ORIGINAL {
             return false;
         }
         self.layer.store(layer, Ordering::Release);

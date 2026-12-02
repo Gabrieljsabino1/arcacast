@@ -18,6 +18,12 @@ import { sfx } from '../sfx';
 import { isTauri } from '../mock';
 
 const IDLE_MS = 2600;
+const QUALITY_LABEL: Record<Quality, string> = { original: 'ORIGINAL', medium: '720p', economy: '480p' };
+const QUALITY_OPTIONS: { q: Quality; title: string; desc: string }[] = [
+  { q: 'original', title: 'Original', desc: 'Qualidade nativa de quem transmite' },
+  { q: 'medium', title: 'Intermediária · 720p', desc: '~2 a 4,5 Mbps · Muda na hora sem reconectar' },
+  { q: 'economy', title: 'Econômica · 480p', desc: '~1,2 Mbps · Muda na hora sem reconectar' },
+];
 const win = () => getCurrentWindow();
 const RETRYABLE = /repassador|replaced|timed out|reset|timeout/i;
 
@@ -128,8 +134,8 @@ export function RemoteStreamTile({
 
   const changeQuality = async (q: Quality) => {
     setQualityMenu(false);
-    // Rebaixado automaticamente pelo host: escolher "Original" de novo precisa avisar o host.
-    if (q === quality && !(autoEco && q === 'original')) return;
+    // Só ignora se já é a preferida E a recebida (o host pode ter rebaixado ou servido outra camada).
+    if (q === quality && q === shownQuality) return;
     try { localStorage.setItem('arca.quality', q); } catch { /* ignore */ }
     setQuality(q);
     const switchedLive = await api.setWatchQuality(code, q).catch(() => false);
@@ -140,9 +146,13 @@ export function RemoteStreamTile({
 
   const v = info?.video;
   const hw = playerRef.current?.stats.hardware;
-  // Qualidade realmente recebida: o host pode ter rebaixado para 480p por causa da nossa conexão.
-  const autoEco = !!(watching && status?.autoEconomy);
-  const shownQuality: Quality = autoEco ? 'economy' : quality;
+  // Qualidade realmente recebida: o ABR pode ter rebaixado, e o host avisa quando serve outra camada
+  // (720p sem a camada 720p vira a original). A escolhida fica guardada em `quality` e vale para a próxima conexão.
+  const shownQuality: Quality = watching && status ? status.quality : quality;
+  const autoDown = !!(watching && status?.autoLayer && shownQuality !== 'original');
+  // Original de 720p ou menos: não existe camada 720p, então a opção não faz sentido.
+  const hide720 = shownQuality === 'original' && !!v && v.height <= 720;
+  const qualityOptions = QUALITY_OPTIONS.filter((o) => !(hide720 && o.q === 'medium'));
 
   return (
     <div className={`stream-tile ${focused ? 'focused' : ''}`} onDoubleClick={canFocus ? onFocus : undefined}>
@@ -189,10 +199,10 @@ export function RemoteStreamTile({
         </div>
       )}
 
-      {autoEco && !status?.relayBlocked && (
+      {autoDown && !status?.relayBlocked && (
         <div className="tile-banner">
           <span style={{ color: 'var(--accent)' }}>●</span>
-          <span className="grow">Sua conexão não estava aguentando a qualidade original. Mudamos só a sua tela para 480p; ela volta sozinha quando a rede melhorar.</span>
+          <span className="grow">Sua conexão não estava aguentando a qualidade original. Mudamos só a sua tela para {QUALITY_LABEL[shownQuality]}; ela volta sozinha quando a rede melhorar.</span>
           <button className="btn sm ghost" onClick={() => void changeQuality('original')}>Voltar para original</button>
         </div>
       )}
@@ -224,18 +234,16 @@ export function RemoteStreamTile({
             onChange={(e) => { setVolume(Number(e.target.value) / 100); setMuted(false); }} />
           <div style={{ position: 'relative' }}>
             <button className="q-btn" title="Qualidade recebida (troca na hora)" onClick={() => setQualityMenu((o) => !o)}>
-              <Gauge width={14} /> {shownQuality === 'economy' ? (autoEco ? '480p · AUTO' : '480p') : 'ORIGINAL'}
+              <Gauge width={14} /> {QUALITY_LABEL[shownQuality]}{autoDown ? ' · AUTO' : ''}
             </button>
             {qualityMenu && (
               <div className="menu" style={{ left: 0, bottom: 36 }}>
-                <button onClick={() => void changeQuality('original')}>
-                  <div className={`radio ${shownQuality === 'original' ? 'on' : ''}`} />
-                  <div><div>Original</div><div className="d">Qualidade nativa de quem transmite</div></div>
-                </button>
-                <button onClick={() => void changeQuality('economy')}>
-                  <div className={`radio ${shownQuality === 'economy' ? 'on' : ''}`} />
-                  <div><div>Econômica · 480p</div><div className="d">~1,2 Mbps · Muda na hora sem reconectar</div></div>
-                </button>
+                {qualityOptions.map(({ q, title, desc }) => (
+                  <button key={q} onClick={() => void changeQuality(q)}>
+                    <div className={`radio ${shownQuality === q ? 'on' : ''}`} />
+                    <div><div>{title}</div><div className="d">{desc}</div></div>
+                  </button>
+                ))}
               </div>
             )}
           </div>
@@ -371,6 +379,7 @@ function LocalPreviewTile({
             <span className="sep">•</span>
             <span>{`${(hostStatus.kbps / 1000).toFixed(1)} Mbps`}</span>
             {hostStatus.abrActive && <><span className="sep">•</span><span className="p2p">ABR</span></>}
+            {hostStatus.mediumActive && <><span className="sep">•</span><span>+720p</span></>}
             {hostStatus.economyActive && <><span className="sep">•</span><span>+480p</span></>}
           </div>
         )}
@@ -930,7 +939,7 @@ export function Room({
                         <div className="faint tiny ellipsis">
                           {m.isOwner ? 'Anfitrião' : m.direct ? `P2P · ${m.rttMs} ms` : `Ponte · ${m.rttMs} ms`}
                           {viewerDetail?.via ? ` · via ${viewerDetail.via}` : ''}
-                          {viewerDetail?.economy ? ' · 480p' : ''}
+                          {viewerDetail && viewerDetail.quality !== 'original' ? ` · ${QUALITY_LABEL[viewerDetail.quality]}` : ''}
                           {viewerDetail?.relayBlocked ? ' · CGNAT aguardando ponte' : ''}
                         </div>
                       </div>
