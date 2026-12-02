@@ -110,6 +110,14 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 - **Bitrate da 720p segue a original:** ~45 % do bitrate *atual* da original (entre 2 e 4,5 Mbps, nunca acima de 3/4 dela), ajustado ao vivo (`OnDemandLayer::set_kbps`). Antes era fixado na criação a partir do alvo e podia passar da original quando o ABR a reduzia por upload fraco.
 - A UI recebe `quality: 'original' | 'medium' | 'economy'` e `autoLayer` (antes `economy`/`autoEconomy`). `quality` é a camada **recebida**: quando o host serve uma camada diferente da pedida, manda `LayerChanged { auto: false }` (no `Hello` e no `SetLayer`), e o selo/menu seguem ela; a preferência do espectador fica no `localStorage` para a próxima conexão.
 
+### M. Correções depois da 1.1.0 (não lançado)
+- **Janela que cresce (`wgc.rs`):** no quadro do redimensionamento, `ContentSize` já é o tamanho novo e a textura ainda é do pool antigo. O tamanho entregue é limitado ao da textura; sem isso o `VideoProcessorBlt` recebia um retângulo maior que a textura e falhava com `E_INVALIDARG`, derrubando o pipeline. Caso real: vídeo do navegador alternando tela cheia (1920×1032 ↔ 1920×1080), com dezenas de quedas por live.
+- **`video_thread`:** a contagem de falhas zera se o pipeline rodou `HEALTHY_RUN` (30 s); antes, depois de 4 quedas espaçadas, toda queda esperava 10 s.
+- **Descarte ≠ espera de keyframe (`media.rs`):** `ViewerSlot::resync_loss` diz se o `resync` atual veio de perda (fila cheia ou `RequestKeyframe`). Só então os quadros pulados somam em `dropped`. Entrada, troca de camada (ABR, manual ou 720p sumindo) não contam. Sem isso o ABR rebaixava em cascata 2 s depois de cada troca.
+- **Carência do ABR:** `AbrViewer::settle` ignora congestionamento por `SETTLE_SECS` (3 s) depois de entrar ou trocar de camada.
+- **Espectador espera o keyframe da camada:** quadros comuns de uma camada que ainda não começou ficam em `early` (até `STRAY_MAX` = 30 em `EARLY_MAX_AGE` = 1 s) e entram no `hold` quando o keyframe chega. Antes, o quadro seguinte chegando antes do keyframe (streams paralelos) gerava `RequestKeyframe` e ~1 s de tela preta na entrada; e restos da camada anterior faziam o espectador voltar para ela.
+- **Para reproduzir:** `tools/scripts/test-pattern.ps1` com um timer que alterna `ClientSize` entre 1280×720 e 1280×768 a cada 3 s + `arca stream host --window "ArcaCast Test Pattern"`; e `arca stream watch` contra ele olhando `drop=` na linha do host.
+
 ---
 
 ## 3. Invariantes para Modificações Futuras (NÃO QUEBRAR)

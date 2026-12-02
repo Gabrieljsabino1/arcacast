@@ -2,6 +2,19 @@
 
 Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz).
 
+## Não lançado
+
+### Transmissão que não trava ao redimensionar a janela
+- **"Parâmetro incorreto (0x80070057)" ao aumentar a janela:** no quadro em que a janela transmitida cresce (ex.: vídeo do navegador entrando em tela cheia, 1920×1032 → 1920×1080), o WGC já informa o tamanho novo, mas a textura ainda é a do pool antigo. O conversor lia fora dela, a GPU recusava e a transmissão caía e era recriada (vídeo parado 2–10 s, às vezes seguido de travamento do encoder). Agora o tamanho usado é limitado ao da textura (`wgc.rs`). Medido com uma janela de teste mudando de tamanho a cada 3 s por 40 s: antes 1 erro a cada aumento, agora nenhum, ~57 fps estáveis.
+- **Espera entre tentativas volta a 2 s:** a contagem de falhas do `video_thread` só zerava ao trocar a fonte. Depois de 4 quedas espaçadas (horas de live), cada nova queda deixava o vídeo parado 10 s. Agora zera se a transmissão rodou 30 s sem erro.
+- O erro de conversão diz o tamanho (`conversão WxH`) no log.
+
+### ABR sem rebaixar à toa
+- **Espera pelo keyframe não conta mais como perda:** ao entrar ou trocar de camada, o host pula quadros até o próximo keyframe, e cada quadro pulado contava como descarte. A 60 fps, 50 ms de espera já davam os 3 descartes que o ABR lê como rede ruim. Por isso, mesmo com rede boa, quem subia para a original era rebaixado 2 s depois, e quem ia para a 720p descia para a 480p 2 s depois, em cascata (visto no log de uma live real). Agora só contam os quadros pulados depois de perda de verdade: fila cheia ou pedido de keyframe do espectador (`ViewerSlot::resync_loss`).
+- **Carência de 3 s no ABR** depois de entrar ou trocar de camada (`SETTLE_SECS`): o keyframe grande e a fila recomeçando também elevam RTT e atrasos por 1–2 s.
+- **~1 s de tela preta ao entrar:** os quadros vão em streams QUIC paralelos e o quadro seguinte (pequeno) costumava chegar antes do keyframe (grande). O espectador achava que tinha perdido o keyframe, pedia outro, e o host pulava quadros até o próximo (intervalo mínimo de 1,2 s). Agora quadros que chegam antes do keyframe da camada esperam por ele (até 1 s, 30 quadros) e entram na fila de reordenação. Restos da camada anterior ainda em trânsito também não fazem mais o espectador "voltar" para ela. Medido no mesmo PC: descartes na entrada de 68 → 0, e o primeiro segundo passa de 0 para 60 fps.
+- Sem mudança no fio (protocolo continua v5): as correções do host valem com espectadores na 1.1.0, e as do espectador com hosts na 1.1.0.
+
 ## v1.1.0 (2026-12-02) — Camada 720p e transmissão sem queda de fps
 
 ### Camada 720p no ABR
