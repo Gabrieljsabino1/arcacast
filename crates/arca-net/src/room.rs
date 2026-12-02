@@ -584,7 +584,6 @@ impl RoomClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bind;
 
     fn dummy_stream(id: EndpointId, title: &str) -> RoomStreamInfo {
         RoomStreamInfo {
@@ -603,9 +602,9 @@ mod tests {
 
     #[tokio::test]
     async fn password_room_asks_checks_and_blocks_after_failures() {
-        let ep_owner = bind(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await.unwrap();
-        let ep_a = bind(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await.unwrap();
-        let ep_b = bind(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await.unwrap();
+        let ep_owner = crate::bind_online(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await;
+        let ep_a = crate::bind_online(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await;
+        let ep_b = crate::bind_online(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await;
         let (room, _ev) = RoomHost::new(ep_owner.id(), "Owner".into(), "#FF5500".into());
         room.open(JoinPolicy::AskAll);
         room.set_password(Some(" segredo ".into()));
@@ -647,9 +646,9 @@ mod tests {
         let k_a = iroh::SecretKey::generate();
         let k_b = iroh::SecretKey::generate();
 
-        let ep_owner = bind(k_owner, vec![ALPN_ROOM.to_vec()]).await.unwrap();
-        let ep_a = bind(k_a, vec![ALPN_ROOM.to_vec()]).await.unwrap();
-        let ep_b = bind(k_b, vec![ALPN_ROOM.to_vec()]).await.unwrap();
+        let ep_owner = crate::bind_online(k_owner, vec![ALPN_ROOM.to_vec()]).await;
+        let ep_a = crate::bind_online(k_a, vec![ALPN_ROOM.to_vec()]).await;
+        let ep_b = crate::bind_online(k_b, vec![ALPN_ROOM.to_vec()]).await;
 
         let (room, _ev) = RoomHost::new(ep_owner.id(), "Owner".into(), "#FF5500".into());
         room.open(JoinPolicy::Open);

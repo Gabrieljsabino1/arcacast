@@ -134,8 +134,8 @@ export function RemoteStreamTile({
 
   const changeQuality = async (q: Quality) => {
     setQualityMenu(false);
-    // Rebaixado automaticamente pelo host: escolher de novo a mesma qualidade precisa avisar o host.
-    if (q === quality && !autoDown) return;
+    // Só ignora se já é a preferida E a recebida (o host pode ter rebaixado ou servido outra camada).
+    if (q === quality && q === shownQuality) return;
     try { localStorage.setItem('arca.quality', q); } catch { /* ignore */ }
     setQuality(q);
     const switchedLive = await api.setWatchQuality(code, q).catch(() => false);
@@ -146,9 +146,13 @@ export function RemoteStreamTile({
 
   const v = info?.video;
   const hw = playerRef.current?.stats.hardware;
-  // Qualidade realmente recebida: o host pode ter rebaixado para 720p ou 480p por causa da nossa conexão.
-  const autoDown = !!(watching && status?.autoLayer && status.quality !== 'original');
-  const shownQuality: Quality = autoDown && status ? status.quality : quality;
+  // Qualidade realmente recebida: o ABR pode ter rebaixado, e o host avisa quando serve outra camada
+  // (720p sem a camada 720p vira a original). A escolhida fica guardada em `quality` e vale para a próxima conexão.
+  const shownQuality: Quality = watching && status ? status.quality : quality;
+  const autoDown = !!(watching && status?.autoLayer && shownQuality !== 'original');
+  // Original de 720p ou menos: não existe camada 720p, então a opção não faz sentido.
+  const hide720 = shownQuality === 'original' && !!v && v.height <= 720;
+  const qualityOptions = QUALITY_OPTIONS.filter((o) => !(hide720 && o.q === 'medium'));
 
   return (
     <div className={`stream-tile ${focused ? 'focused' : ''}`} onDoubleClick={canFocus ? onFocus : undefined}>
@@ -234,7 +238,7 @@ export function RemoteStreamTile({
             </button>
             {qualityMenu && (
               <div className="menu" style={{ left: 0, bottom: 36 }}>
-                {QUALITY_OPTIONS.map(({ q, title, desc }) => (
+                {qualityOptions.map(({ q, title, desc }) => (
                   <button key={q} onClick={() => void changeQuality(q)}>
                     <div className={`radio ${shownQuality === q ? 'on' : ''}`} />
                     <div><div>{title}</div><div className="d">{desc}</div></div>

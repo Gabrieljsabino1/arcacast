@@ -11,6 +11,8 @@ Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz
 - O bitrate da 720p acompanha o da original ao vivo (~45 %, entre 2 e 4,5 Mbps, nunca acima de 3/4 dela): quando o ABR reduz a original por upload fraco, a 720p desce junto.
 - Camadas sob demanda com falha ao criar o encoder tentam de novo a cada 5 s (antes tentavam a cada ciclo de ~5 ms, enchendo o log).
 - Telemetria de quem transmite mostra `+720p` quando a camada está ativa, e o upload estimado inclui ela.
+- **Selo com a qualidade recebida de verdade:** quando o host serve outra camada que não a pedida (720p sem a camada 720p, ou 720p/480p pedida a um repassador), ele avisa com `Control::LayerChanged { auto: false }`, no `Hello` e no `SetLayer` (mensagem que já existia, sem mudar o fio). O selo e o menu de qualidade mostram a camada recebida, e a opção 720p some quando a original já tem 720p ou menos.
+- **Novidades 1.1.0** em `releaseNotes.ts` (o número de versão do app muda no lançamento).
 - **Protocolo v5** (`PROTOCOL_VERSION` 4 → 5): uma v4 não sabe o que é a camada 2, então todos na sala precisam estar na versão nova.
 
 ### Transmissão não cai mais para ~26 fps

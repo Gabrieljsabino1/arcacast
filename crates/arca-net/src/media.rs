@@ -634,6 +634,7 @@ impl MediaHost {
             bail!("esperava Hello");
         };
         let name: String = name.chars().take(24).collect();
+        let requested = clamp_layer(layer);
         let layer = self.served_layer(layer);
 
         // 1. Autorização.
@@ -771,7 +772,9 @@ impl MediaHost {
             dropped: AtomicU64::new(0),
             subtree: Mutex::new(Vec::new()),
             auto_layer: AtomicBool::new(false),
-            layer_notice: AtomicU8::new(NO_NOTICE),
+            // Pediu uma camada que não existe aqui (ex.: 720p sem a camada 720p, ou 720p/480p num
+            // repassador): avisa qual está recebendo de verdade, para a UI não mostrar a qualidade errada.
+            layer_notice: AtomicU8::new(if effective_layer != requested { effective_layer } else { NO_NOTICE }),
             manual_at: Mutex::new(None),
         });
         if let Some(old) = self.inner.viewers.lock().unwrap().insert(id, slot.clone()) {
@@ -810,7 +813,9 @@ impl MediaHost {
                             let next = self.served_layer(layer);
                             let prev = slot.layer.swap(next, Ordering::AcqRel);
                             slot.auto_layer.store(false, Ordering::Release);
-                            slot.layer_notice.store(NO_NOTICE, Ordering::Release);
+                            // Pedido atendido com outra camada (720p sem a camada 720p): avisa a servida.
+                            let notice = if next != clamp_layer(layer) { next } else { NO_NOTICE };
+                            slot.layer_notice.store(notice, Ordering::Release);
                             *slot.manual_at.lock().unwrap() = Some(Instant::now());
                             if next != prev {
                                 slot.resync.store(true, Ordering::Release);
@@ -1311,12 +1316,25 @@ mod tests {
         VideoPacket::new(header, &vec![(seq % 251) as u8; 24_000])
     }
 
+    /// Próximo `LayerChanged` recebido pelo espectador (ignora vídeo e outros eventos), em até 3 s.
+    async fn next_notice(rx: &mut mpsc::UnboundedReceiver<MediaEvent>) -> Option<(u8, bool)> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(Some(MediaEvent::LayerChanged { layer, auto })) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            {
+                return Some((layer, auto));
+            }
+        }
+        None
+    }
+
     /// Host e espectador reais (QUIC local): quadros chegam completos e em ordem, e o rebaixamento
     /// automático do ABR chega ao espectador como `LayerChanged { auto: true }` + StreamInfo da 480p.
     #[tokio::test]
     async fn video_in_order_and_auto_layer_notice() {
-        let ep_h = crate::bind(iroh::SecretKey::generate(), vec![ALPN_MEDIA.to_vec()]).await.unwrap();
-        let ep_v = crate::bind(iroh::SecretKey::generate(), vec![ALPN_MEDIA.to_vec()]).await.unwrap();
+        let ep_h = crate::bind_online(iroh::SecretKey::generate(), vec![ALPN_MEDIA.to_vec()]).await;
+        let ep_v = crate::bind_online(iroh::SecretKey::generate(), vec![ALPN_MEDIA.to_vec()]).await;
         let (host, _ev) = MediaHost::new(ep_h.id(), true);
         host.set_policy(JoinPolicy::Open);
         host.set_info(0, info(0));
@@ -1396,6 +1414,12 @@ mod tests {
         host.set_medium_available(false);
         let s = &host.viewer_stats()[0];
         assert_eq!((s.layer, s.auto_layer), (LAYER_ORIGINAL, false));
+        assert_eq!(next_notice(&mut ev_rx).await, Some((LAYER_ORIGINAL, false)), "aviso da volta para a original");
+
+        // Pedir 720p sem a camada 720p: recebe a original e é avisado disso (a UI mostra a qualidade real).
+        viewer.set_layer(LAYER_MEDIUM).unwrap();
+        assert_eq!(next_notice(&mut ev_rx).await, Some((LAYER_ORIGINAL, false)), "aviso da camada servida");
+        assert_eq!(host.viewer_stats()[0].layer, LAYER_ORIGINAL);
 
         viewer.close();
         pump.abort();

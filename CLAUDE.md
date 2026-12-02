@@ -108,7 +108,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 - 720p e 480p saem sempre direto da origem (repassadores só repassam a original), e quem tem filhos na árvore nunca é rebaixado.
 - **Só no modo normal do encoder (`medium_possible`):** nos modos compatível e software não há 720p e o ABR desce direto para a 480p. Placa antiga (caso da RX 550, seção K) com 3 encoders ao mesmo tempo (original 60 fps + 720p 60 fps + 480p) pode travar justamente quando a rede de alguém já está ruim.
 - **Bitrate da 720p segue a original:** ~45 % do bitrate *atual* da original (entre 2 e 4,5 Mbps, nunca acima de 3/4 dela), ajustado ao vivo (`OnDemandLayer::set_kbps`). Antes era fixado na criação a partir do alvo e podia passar da original quando o ABR a reduzia por upload fraco.
-- A UI recebe `quality: 'original' | 'medium' | 'economy'` e `autoLayer` (antes `economy`/`autoEconomy`).
+- A UI recebe `quality: 'original' | 'medium' | 'economy'` e `autoLayer` (antes `economy`/`autoEconomy`). `quality` é a camada **recebida**: quando o host serve uma camada diferente da pedida, manda `LayerChanged { auto: false }` (no `Hello` e no `SetLayer`), e o selo/menu seguem ela; a preferência do espectador fica no `localStorage` para a próxima conexão.
 
 ---
 

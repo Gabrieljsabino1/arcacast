@@ -9,6 +9,16 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.1.0',
+    date: '02/12/2026',
+    items: [
+      'Nova qualidade 720p para quem assiste: no botão de qualidade da tela, escolha Original, 720p ou 480p. A troca acontece na hora, sem reconectar.',
+      'Se a sua internet não der conta da qualidade original, o ArcaCast baixa só a sua tela, primeiro para 720p e, se ainda não der, para 480p. Quando a rede melhora, ela volta sozinha, um passo de cada vez, até a original.',
+      'A transmissão não cai mais para uns 26 fps depois de alguns segundos ao vivo.',
+      'Importante: todo mundo na sala precisa estar na versão 1.1.0 para se conectar. O ArcaCast se atualiza sozinho quando você não está numa sala.',
+    ],
+  },
+  {
     version: '1.0.1',
     date: '28/11/2026',
     items: [
