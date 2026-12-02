@@ -1,4 +1,4 @@
-//! Protocolo de fio do ArcaCast v4 (versionado). Independente de plataforma e de transporte.
+//! Protocolo de fio do ArcaCast v5 (versionado). Independente de plataforma e de transporte.
 //!
 //! - Mídia (`arcacast/media/3`): controle bidirecional + 1 stream QUIC por quadro de vídeo + datagramas Opus.
 //! - Sala (`arcacast/room/1`): sala compartilhada estilo Discord com lista de membros, aprovação e até 2 streams simultâneos.
@@ -7,7 +7,8 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 4;
+/// v5: camada intermediária `LAYER_MEDIUM` (720p). Uma v4 não sabe o que é a camada 2.
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const ALPN_MEDIA: &[u8] = b"arcacast/media/3";
 pub const ALPN_CTRL: &[u8] = b"arcacast/ctrl/2";
 pub const ALPN_ROOM: &[u8] = b"arcacast/room/1";
@@ -15,9 +16,23 @@ pub const ALPN_ROOM: &[u8] = b"arcacast/room/1";
 /// Limite de transmissões simultâneas dentro de uma mesma sala.
 pub const MAX_ROOM_STREAMS: usize = 2;
 
-/// Camadas de vídeo: a original e uma econômica (480p, ≤30 fps) gerada sob demanda.
+/// Camadas de vídeo: a original, uma econômica (480p, ≤30 fps) e uma intermediária (720p), as duas
+/// últimas geradas sob demanda. Os números não seguem a ordem de qualidade (a 720p veio depois).
 pub const LAYER_ORIGINAL: u8 = 0;
 pub const LAYER_ECONOMY: u8 = 1;
+pub const LAYER_MEDIUM: u8 = 2;
+/// Quantidade de camadas (tamanho dos vetores indexados por camada).
+pub const LAYER_COUNT: usize = 3;
+
+/// Índice seguro de uma camada vinda da rede (valor desconhecido vira a econômica).
+pub fn layer_index(layer: u8) -> usize {
+    if (layer as usize) < LAYER_COUNT { layer as usize } else { LAYER_ECONOMY as usize }
+}
+
+/// Camada de um valor recebido da rede, limitada às conhecidas.
+pub fn clamp_layer(layer: u8) -> u8 {
+    layer_index(layer) as u8
+}
 
 /// Quem está assistindo uma transmissão (para a árvore de redistribuição e telemetria).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,7 +96,7 @@ pub enum Control {
     Subtree { members: Vec<Member> },
     /// Host -> espectador. Reenviado quando o formato muda.
     StreamInfo { video: Option<VideoInfo>, audio: Option<AudioInfo>, title: String },
-    /// Espectador -> host: troca a camada recebida (LAYER_ORIGINAL / LAYER_ECONOMY) sem reconectar.
+    /// Espectador -> host: troca a camada recebida (LAYER_ORIGINAL / LAYER_MEDIUM / LAYER_ECONOMY) sem reconectar.
     SetLayer { layer: u8 },
     /// Espectador -> host: perdeu referência, precisa de um keyframe.
     RequestKeyframe,

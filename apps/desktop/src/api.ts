@@ -24,7 +24,7 @@ export interface Contact {
 }
 export interface FriendRequest { id: string; code: string; nick: string; color: string }
 export interface RoomMember {
-  id: string; name: string; color: string; via: string | null; economy: boolean; direct: boolean; rttMs: number;
+  id: string; name: string; color: string; via: string | null; quality: Quality; direct: boolean; rttMs: number;
   kbps?: number; dropped?: number; relayBlocked?: boolean;
 }
 export interface RoomParticipant {
@@ -57,6 +57,7 @@ export interface HostStatus {
   title: string; width: number; height: number; encoder: string; fps: number; sourceFps: number;
   kbps: number; targetKbps: number; effectiveKbps: number; abrActive: boolean;
   encodeMs: number; keyframes: number; economyActive: boolean; economyKbps: number;
+  mediumActive: boolean; mediumKbps: number;
   error: string | null; sourcePaused: boolean;
   audio: { name: string; peak: number }[];
   members: RoomMember[]; directCount: number; uploadKbps: number;
@@ -65,9 +66,11 @@ export interface HostStatus {
 export interface ViewerStatus {
   connected: boolean; direct: boolean; relayBlocked: boolean; rttMs: number; fps: number; kbps: number;
   videoLatencyMs: number; audioBufferMs: number; audioLost: number; audioRecovered: number; ended: string | null;
-  viaRelay: boolean; relayingTo: number; economy: boolean;
-  /** O host rebaixou este espectador para 480p automaticamente (ABR). */
-  autoEconomy?: boolean;
+  viaRelay: boolean; relayingTo: number;
+  /** Camada que este espectador está recebendo. */
+  quality: Quality;
+  /** O host rebaixou este espectador (720p ou 480p) automaticamente (ABR). */
+  autoLayer?: boolean;
 }
 export interface StreamInfo {
   type: 'info'; title: string;
@@ -97,7 +100,8 @@ export type UpdateEvent =
   | { kind: 'verifying' }
   | { kind: 'installing' }
   | { kind: 'error'; message: string };
-export type Quality = 'original' | 'economy';
+/** Camada recebida: a original de quem transmite, 720p ou 480p. */
+export type Quality = 'original' | 'medium' | 'economy';
 export type CloseAction = 'ask' | 'tray' | 'quit';
 export type ContentMode = 'reading' | 'games' | 'movies';
 export type ResId = '720p' | '1080p' | 'native';

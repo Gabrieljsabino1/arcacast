@@ -101,6 +101,12 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 - **Novidades (`src/releaseNotes.ts` + `NotesModal`):** texto para o usuário, separado do CHANGELOG técnico. Toda versão nova precisa de uma entrada lá.
 - **Log (`src-tauri/src/logging.rs`):** arquivo em `%APPDATA%\ArcaCast\logs\arcacast[-perfil].log`, gira em 4 MB, inclui pânicos. `diagnostics` monta o relatório de Ajustes (GPUs via DXGI com versão do driver, encoders, estado, log recente).
 
+### L. Camada 720p no ABR (não lançado, protocolo v5)
+- **Por que:** com a conexão de um espectador ruim na original 1080p, o ABR mandava direto para 480p, uma queda grande demais para quem só precisava de um pouco menos de banda. Pedido (contribuição externa): degrau intermediário em 720p e volta para a original quando estabilizar.
+- **Como:** `LAYER_MEDIUM = 2` em `arca-proto` (os números das camadas não seguem a ordem de qualidade; `LAYER_COUNT`, `layer_index` e `clamp_layer` cuidam dos vetores e de valores desconhecidos). O `HostSession` cria a 720p sob demanda com `OnDemandLayer` (a mesma estrutura agora cuida da 480p). `MediaHost::set_medium_available` diz se a 720p existe (original > 720p); sem ela, `served_layer` entrega a original a quem pede 720p, e quem estava na 720p é movido para a original. O `AbrController` desce um degrau por vez (original → 720p → 480p, 2 s de congestionamento por degrau) e sobe um degrau por vez a cada período limpo.
+- 720p e 480p saem sempre direto da origem (repassadores só repassam a original), e quem tem filhos na árvore nunca é rebaixado.
+- A UI recebe `quality: 'original' | 'medium' | 'economy'` e `autoLayer` (antes `economy`/`autoEconomy`).
+
 ---
 
 ## 3. Invariantes para Modificações Futuras (NÃO QUEBRAR)

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use arca_proto::{
-    AudioHeader, Codec, Control, Member, VideoHeader, ALPN_MEDIA, LAYER_ECONOMY, LAYER_ORIGINAL, MAX_CONTROL,
-    PROTOCOL_VERSION,
+    clamp_layer, layer_index, AudioHeader, Codec, Control, Member, VideoHeader, ALPN_MEDIA, LAYER_COUNT, LAYER_MEDIUM,
+    LAYER_ORIGINAL, MAX_CONTROL, PROTOCOL_VERSION,
 };
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -142,7 +142,7 @@ pub struct ViewerStats {
     pub relay_slots: u8,
     pub free_relay_slots: u8,
     pub layer: u8,
-    /// Camada atual foi imposta pelo ABR (rebaixado para 480p automaticamente).
+    /// Camada atual foi imposta pelo ABR (rebaixado para 720p ou 480p automaticamente).
     pub auto_layer: bool,
     /// Espectador trocou de camada manualmente há pouco: o ABR não deve rebaixá-lo de novo agora.
     pub manual_hold: bool,
@@ -219,10 +219,13 @@ struct HostInner {
     viewers: Mutex<HashMap<EndpointId, Arc<ViewerSlot>>>,
     max_direct: AtomicUsize,
     max_economy: AtomicUsize,
-    info: Mutex<[Option<Control>; 2]>,
-    keyframe_needed: [AtomicBool; 2],
-    keyframe_force: [AtomicBool; 2],
-    last_keyframe: Mutex<[Option<Instant>; 2]>,
+    info: Mutex<[Option<Control>; LAYER_COUNT]>,
+    keyframe_needed: [AtomicBool; LAYER_COUNT],
+    keyframe_force: [AtomicBool; LAYER_COUNT],
+    last_keyframe: Mutex<[Option<Instant>; LAYER_COUNT]>,
+    /// A camada 720p só existe quando a original é maior que 720p (o motor avisa). Sem ela, quem pede
+    /// 720p recebe a original, que já é 720p ou menos.
+    medium_available: AtomicBool,
     events: mpsc::UnboundedSender<HostEvent>,
     policy: AtomicU8,
     contacts: Mutex<HashSet<EndpointId>>,
@@ -250,10 +253,11 @@ impl MediaHost {
             viewers: Mutex::new(HashMap::new()),
             max_direct: AtomicUsize::new(usize::MAX),
             max_economy: AtomicUsize::new(12),
-            info: Mutex::new([None, None]),
-            keyframe_needed: [AtomicBool::new(true), AtomicBool::new(true)],
-            keyframe_force: [AtomicBool::new(true), AtomicBool::new(true)],
-            last_keyframe: Mutex::new([None, None]),
+            info: Mutex::new([const { None }; LAYER_COUNT]),
+            keyframe_needed: [const { AtomicBool::new(true) }; LAYER_COUNT],
+            keyframe_force: [const { AtomicBool::new(true) }; LAYER_COUNT],
+            last_keyframe: Mutex::new([None; LAYER_COUNT]),
+            medium_available: AtomicBool::new(false),
             events: tx,
             policy: AtomicU8::new(JoinPolicy::ContactsOrAsk.to_u8()),
             contacts: Mutex::new(HashSet::new()),
@@ -270,7 +274,7 @@ impl MediaHost {
     // ----- configuração -----
 
     pub fn set_info(&self, layer: u8, info: Control) {
-        let idx = (layer as usize).min(1);
+        let idx = layer_index(layer);
         if let (true, Control::StreamInfo { video: Some(v), .. }) = (idx == 0 && self.inner.root, &info) {
             self.check_codec_support(v.codec);
         }
@@ -296,7 +300,7 @@ impl MediaHost {
     }
 
     pub fn request_keyframe_immediate(&self, layer: u8) {
-        let idx = (layer as usize).min(1);
+        let idx = layer_index(layer);
         self.inner.keyframe_force[idx].store(true, Ordering::Release);
         self.inner.keyframe_needed[idx].store(true, Ordering::Release);
     }
@@ -335,9 +339,9 @@ impl MediaHost {
         self.inner.approved.lock().unwrap().clear();
         self.inner.banned.lock().unwrap().clear();
         self.inner.pending.lock().unwrap().clear();
-        *self.inner.info.lock().unwrap() = [None, None];
+        *self.inner.info.lock().unwrap() = [const { None }; LAYER_COUNT];
         *self.inner.upstream_roster.lock().unwrap() = None;
-        *self.inner.last_keyframe.lock().unwrap() = [None, None];
+        *self.inner.last_keyframe.lock().unwrap() = [None; LAYER_COUNT];
     }
 
     // ----- sala -----
@@ -449,7 +453,7 @@ impl MediaHost {
 
     /// Devolve `true` se o encoder deve emitir um keyframe agora (respeitando cooldown anti-Keyframe Storm).
     pub fn take_keyframe_request(&self, layer: u8) -> bool {
-        let idx = (layer as usize).min(1);
+        let idx = layer_index(layer);
         if !self.inner.keyframe_needed[idx].load(Ordering::Acquire) {
             return false;
         }
@@ -473,7 +477,36 @@ impl MediaHost {
     }
 
     pub fn has_keyframe_needed(&self, layer: u8) -> bool {
-        self.inner.keyframe_needed[(layer as usize).min(1)].load(Ordering::Acquire)
+        self.inner.keyframe_needed[layer_index(layer)].load(Ordering::Acquire)
+    }
+
+    /// O motor avisa se a camada 720p existe (original maior que 720p). Ao deixar de existir, quem
+    /// estava nela passa para a original, que já tem 720p ou menos.
+    pub fn set_medium_available(&self, on: bool) {
+        if self.inner.medium_available.swap(on, Ordering::AcqRel) == on || on {
+            return;
+        }
+        let viewers: Vec<_> = self.inner.viewers.lock().unwrap().values().cloned().collect();
+        for slot in viewers {
+            if slot.layer.compare_exchange(LAYER_MEDIUM, LAYER_ORIGINAL, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                slot.auto_layer.store(false, Ordering::Release);
+                slot.resync.store(true, Ordering::Release);
+                slot.layer_notice.store(LAYER_ORIGINAL, Ordering::Release);
+                self.request_keyframe_immediate(LAYER_ORIGINAL);
+            }
+        }
+    }
+
+    pub fn medium_available(&self) -> bool {
+        self.inner.medium_available.load(Ordering::Acquire)
+    }
+
+    /// Camada que o host realmente serve para um pedido: 720p sem a camada 720p vira a original.
+    fn served_layer(&self, requested: u8) -> u8 {
+        match clamp_layer(requested) {
+            LAYER_MEDIUM if !self.medium_available() => LAYER_ORIGINAL,
+            l => l,
+        }
     }
 
     pub fn viewer_count(&self) -> usize {
@@ -507,7 +540,7 @@ impl MediaHost {
             .collect()
     }
 
-    /// ABR: move só este espectador para outra camada (ex.: 480p quando a conexão dele não aguenta),
+    /// ABR: move só este espectador para outra camada (ex.: 720p quando a conexão dele não aguenta),
     /// sem baixar a qualidade de todo mundo. Só a origem faz isso, e nunca com quem repassa para outros
     /// (os filhos dele recebem a camada original pelo repasse). Devolve `true` se trocou.
     pub fn auto_set_layer(&self, id: EndpointId, layer: u8) -> bool {
@@ -515,15 +548,15 @@ impl MediaHost {
             return false;
         }
         let Some(slot) = self.inner.viewers.lock().unwrap().get(&id).cloned() else { return false };
-        let layer = layer.min(LAYER_ECONOMY);
-        if layer == LAYER_ECONOMY && slot.free_slots() < slot.relay_slots {
+        let layer = self.served_layer(layer);
+        if layer != LAYER_ORIGINAL && slot.free_slots() < slot.relay_slots {
             return false; // tem filhos na árvore
         }
         let prev = slot.layer.swap(layer, Ordering::AcqRel);
         if prev == layer {
             return false;
         }
-        slot.auto_layer.store(layer == LAYER_ECONOMY, Ordering::Release);
+        slot.auto_layer.store(layer != LAYER_ORIGINAL, Ordering::Release);
         slot.resync.store(true, Ordering::Release);
         slot.layer_notice.store(layer, Ordering::Release);
         self.request_keyframe_immediate(layer);
@@ -548,7 +581,7 @@ impl MediaHost {
                     // Quem estava esperando keyframe precisa pedir um (ex.: hole punch concluiu depois de
                     // HOLEPUNCH_GRACE). Sem isso o espectador ficava preto até o próximo GOP (~3 s).
                     // O cooldown em `take_keyframe_request` impede tempestade.
-                    self.inner.keyframe_needed[(layer as usize).min(1)].store(true, Ordering::Release);
+                    self.inner.keyframe_needed[layer_index(layer)].store(true, Ordering::Release);
                     continue;
                 }
                 v.resync.store(false, Ordering::Release);
@@ -556,7 +589,7 @@ impl MediaHost {
             if v.video_tx.try_send(pkt.clone()).is_err() {
                 v.dropped.fetch_add(1, Ordering::Relaxed);
                 v.resync.store(true, Ordering::Release);
-                self.inner.keyframe_needed[(layer as usize).min(1)].store(true, Ordering::Release);
+                self.inner.keyframe_needed[layer_index(layer)].store(true, Ordering::Release);
             }
         }
     }
@@ -601,7 +634,7 @@ impl MediaHost {
             bail!("esperava Hello");
         };
         let name: String = name.chars().take(24).collect();
-        let layer = layer.min(LAYER_ECONOMY);
+        let layer = self.served_layer(layer);
 
         // 1. Autorização.
         if self.inner.root {
@@ -674,8 +707,9 @@ impl MediaHost {
         let (is_full, already_in) = {
             let viewers = self.inner.viewers.lock().unwrap();
             let originals = viewers.values().filter(|v| v.layer.load(Ordering::Relaxed) == LAYER_ORIGINAL).count();
-            let economy = viewers.values().filter(|v| v.layer.load(Ordering::Relaxed) == LAYER_ECONOMY).count();
-            let full = if layer == LAYER_ECONOMY && self.inner.root {
+            // 720p e 480p saem sempre direto da origem (repassadores só repassam a original).
+            let economy = viewers.values().filter(|v| v.layer.load(Ordering::Relaxed) != LAYER_ORIGINAL).count();
+            let full = if layer != LAYER_ORIGINAL && self.inner.root {
                 economy >= self.inner.max_economy.load(Ordering::Relaxed)
             } else {
                 originals >= self.max_direct()
@@ -773,7 +807,7 @@ impl MediaHost {
                 msg = read_control(&mut recv) => {
                     match msg? {
                         Control::SetLayer { layer } if self.inner.root => {
-                            let next = layer.min(LAYER_ECONOMY);
+                            let next = self.served_layer(layer);
                             let prev = slot.layer.swap(next, Ordering::AcqRel);
                             slot.auto_layer.store(false, Ordering::Release);
                             slot.layer_notice.store(NO_NOTICE, Ordering::Release);
@@ -791,8 +825,8 @@ impl MediaHost {
                         }
                         Control::RequestKeyframe => {
                             slot.resync.store(true, Ordering::Release);
-                            let l = slot.layer.load(Ordering::Relaxed) as usize;
-                            self.inner.keyframe_needed[l.min(1)].store(true, Ordering::Release);
+                            let l = layer_index(slot.layer.load(Ordering::Relaxed));
+                            self.inner.keyframe_needed[l].store(true, Ordering::Release);
                         }
                         Control::ReceiverReport { received_kbps, late_frames, audio_lost, .. } => {
                             let mut s = slot.stats.lock().unwrap();
@@ -823,8 +857,8 @@ impl MediaHost {
                         write_control(&mut send, &Control::LayerChanged { layer: notice, auto }).await?;
                     }
 
-                    let l = slot.layer.load(Ordering::Relaxed) as usize;
-                    let info = self.inner.info.lock().unwrap()[l.min(1)].clone();
+                    let l = layer_index(slot.layer.load(Ordering::Relaxed));
+                    let info = self.inner.info.lock().unwrap()[l].clone();
                     if info.is_some() && info != last_info {
                         write_control(&mut send, info.as_ref().unwrap()).await?;
                         last_info = info;
@@ -1241,6 +1275,7 @@ pub fn now_us() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arca_proto::LAYER_ECONOMY;
 
     #[test]
     fn keyframe_cooldown_blocks_storm_unless_forced() {
@@ -1352,11 +1387,32 @@ mod tests {
         let s = &host.viewer_stats()[0];
         assert!(!s.auto_layer && s.manual_hold);
 
+        // Sem a camada 720p (original de 720p ou menos), o ABR não tem para onde descer além da 480p.
+        assert!(!host.auto_set_layer(ep_v.id(), LAYER_MEDIUM));
+        host.set_medium_available(true);
+        assert!(host.auto_set_layer(ep_v.id(), LAYER_MEDIUM));
+        assert_eq!(host.viewer_stats()[0].layer, LAYER_MEDIUM);
+        // A camada 720p some (ex.: encoder caiu para software 720p): o espectador volta para a original.
+        host.set_medium_available(false);
+        let s = &host.viewer_stats()[0];
+        assert_eq!((s.layer, s.auto_layer), (LAYER_ORIGINAL, false));
+
         viewer.close();
         pump.abort();
         srv.abort();
         ep_v.close().await;
         ep_h.close().await;
+    }
+
+    #[test]
+    fn medium_layer_maps_to_original_when_missing() {
+        let id = iroh::SecretKey::generate().public();
+        let (host, _rx) = MediaHost::new(id, true);
+        assert_eq!(host.served_layer(LAYER_MEDIUM), LAYER_ORIGINAL);
+        assert_eq!(host.served_layer(LAYER_ECONOMY), LAYER_ECONOMY);
+        assert_eq!(host.served_layer(200), LAYER_ECONOMY); // valor desconhecido vindo da rede
+        host.set_medium_available(true);
+        assert_eq!(host.served_layer(LAYER_MEDIUM), LAYER_MEDIUM);
     }
 
     #[test]
