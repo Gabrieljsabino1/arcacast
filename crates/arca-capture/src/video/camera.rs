@@ -412,13 +412,12 @@ mod tests {
 
     #[test]
     fn reads_camera_privacy_from_registry() {
-        // A chave geral existe em todo Windows 10/11 ("Allow" ou "Deny").
-        let v = registry_string(
-            HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam",
-            "Value",
-        );
-        assert!(matches!(v.as_deref(), Some("Allow") | Some("Deny")), "{v:?}");
+        // Lê um texto que existe em todo Windows (o número do build), sem depender da câmera nem da
+        // privacidade desta máquina: a chave `ConsentStore\webcam` pode não existir (Windows Server, CI).
+        let build = registry_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild");
+        assert!(build.as_deref().is_some_and(|b| b.parse::<u32>().is_ok()), "{build:?}");
         assert_eq!(registry_string(HKEY_CURRENT_USER, r"Software\ArcaCastNaoExiste", "Value"), None);
+        // Sem a chave, ou com qualquer valor, só não pode travar.
+        let _ = camera_denied_by_privacy();
     }
 }

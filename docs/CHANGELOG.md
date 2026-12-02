@@ -21,6 +21,8 @@ Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz
   - **Câmera ocupada** (`0xC00D3704` e câmera tomada por outro app): pede para fechar o outro app (Discord, Teams, navegador, app Câmera); a transmissão já tenta de novo sozinha.
   - O botão "Trocar janela" vira "Trocar fonte" nesses casos.
 - `HostStatus.errorKind` (`camera_privacy` | `camera_busy`) para a interface não depender do texto do erro. Prévia sem backend: `?campriv` ou `?cambusy` na URL.
+- `reads_camera_privacy_from_registry` não depende mais de a chave `ConsentStore\webcam` existir na máquina (lê o número do build do Windows para testar a leitura do registro).
+- Entrada `1.1.1` em Novidades (`releaseNotes.ts`).
 
 ## v1.1.0 (2026-12-02) — Camada 720p e transmissão sem queda de fps
 
